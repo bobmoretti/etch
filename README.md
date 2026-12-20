@@ -1,5 +1,7 @@
 # etch
 
+[![CI](https://github.com/bobmoretti/etch/actions/workflows/ci.yml/badge.svg)](https://github.com/bobmoretti/etch/actions/workflows/ci.yml)
+
 A minimal, bindless Vulkan 1.3 + Slang 2D graphics engine and UI toolkit in Rust.
 
 ## Crates

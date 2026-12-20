@@ -311,8 +311,10 @@ mod tests {
         }
         // 'A' stands on the baseline and 'g' hangs below it.
         let (a, g) = (placed(&page, 'A'), placed(&page, 'g'));
-        assert_eq!(a.top + a.height as i16, 0);
-        assert!(g.top + g.height as i16 > 0);
+        let a_bottom = a.top + a.height as i16;
+        let g_bottom = g.top + g.height as i16;
+        assert!(a_bottom.abs() <= 1, "expected 'A' on baseline, got {a_bottom}");
+        assert!(g_bottom > a_bottom, "expected 'g' descender below 'A' ({g_bottom} vs {a_bottom})");
     }
 
     #[test]

@@ -13,6 +13,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  SLANG_VERSION: "2026.24.2"
 
 jobs:
   ci:
@@ -21,7 +22,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            slang: linux-x86_64
+          - os: macos-latest
+            slang: macos-aarch64
+          - os: windows-latest
+            slang: windows-x86_64
 
     steps:
       - name: Checkout
@@ -31,12 +38,25 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config fonts-dejavu-core
 
-      - name: Install Vulkan SDK (includes slangc)
-        uses: jakoch/install-vulkan-sdk-action@v1
+      - name: Cache Slang
+        id: slang-cache
+        uses: actions/cache@v6
         with:
-          cache: true
-          install_runtime: false
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          path: ~/slang
+          key: slang-${{ matrix.slang }}-${{ env.SLANG_VERSION }}
+
+      - name: Install Slang (slangc)
+        if: steps.slang-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p ~/slang && cd ~/slang
+          curl -fsSL --retry 3 "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-${{ matrix.slang }}.tar.gz" | tar -xz
+
+      - name: Add slangc to PATH
+        shell: bash
+        run: |
+          slang_bin=$(dirname "$(find ~/slang -type f \( -name 'slangc' -o -name 'slangc.exe' \) | sed -n '1p')")
+          echo "$(cygpath -w "$slang_bin" 2>/dev/null || echo "$slang_bin")" >> "$GITHUB_PATH"
 
       - name: Verify slangc
         shell: bash

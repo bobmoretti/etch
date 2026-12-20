@@ -2,6 +2,7 @@
 name = "etch-gpu"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 # Lets build.rs hand the shaders/ directory to the build scripts of crates that depend on this one.
 links = "etch_gpu"
 

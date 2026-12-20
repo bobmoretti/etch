@@ -14,3 +14,7 @@ A minimal, bindless Vulkan 1.3 + Slang 2D graphics engine and UI toolkit in Rust
 
 - Rust (Edition 2024)
 - Vulkan SDK (`slangc` on `PATH` or via `VULKAN_SDK`)
+
+## License
+
+Licensed under the [Mozilla Public License 2.0](LICENSE) (`MPL-2.0`).

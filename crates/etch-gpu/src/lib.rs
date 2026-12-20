@@ -36,6 +36,7 @@ pub use device::Device;
 use frame::Frame;
 use image::ImageState;
 use instance::Instance;
+pub use instance::Validation;
 pub use pass::Pass;
 pub use pipeline::{Blend, PipelineDesc, PipelineHandle};
 use pipelines::Pipelines;
@@ -115,8 +116,9 @@ impl VulkanCore {
         width: u32,
         height: u32,
         present_mode: PresentMode,
+        validation: Validation,
     ) -> Self {
-        let instance = Instance::new(display);
+        let instance = Instance::new(display, validation);
 
         let surface_loader = khr::surface::Instance::new(&instance.entry, &instance.raw);
         let surface = unsafe {

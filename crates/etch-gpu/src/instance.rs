@@ -9,6 +9,22 @@ use raw_window_handle::DisplayHandle;
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 
+/// Controls whether `etch-gpu` enables or disables the Khronos Vulkan validation layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Validation {
+    /// Leave layer selection to standard OS Vulkan layer discovery (`vkconfig`,
+    /// `VK_INSTANCE_LAYERS`, `VK_LOADER_LAYERS_ENABLE`, implicit layers).
+    /// Neither enables nor suppresses `VK_LAYER_KHRONOS_validation`.
+    #[default]
+    Auto,
+    /// Enable `VK_LAYER_KHRONOS_validation` if installed on the system, logging a warning if
+    /// it is unavailable.
+    Enabled,
+    /// Disable validation checks (including if `VK_LAYER_KHRONOS_validation` is enabled
+    /// independently via standard OS Vulkan layer discovery).
+    Disabled,
+}
+
 pub(super) struct Instance {
     // Keep the Vulkan library open until we've destroyed the device and instance
     pub entry: ash::Entry,
@@ -19,50 +35,82 @@ pub(super) struct Instance {
 }
 
 impl Instance {
-    pub fn new(display: DisplayHandle) -> Self {
+    pub fn new(display: DisplayHandle, validation: Validation) -> Self {
         let entry = unsafe { ash::Entry::load() }.expect("Failed to load Vulkan loader.");
         let appinfo = vk::ApplicationInfo::default()
             .application_name(c"or-ng")
             .api_version(make_api_version(0, 1, 4, 0));
 
-        let validation = cfg!(debug_assertions) && validation_layer_available(&entry);
-        if validation {
-            log::info!(target: "vulkan", "Vulkan validation enabled (VK_LAYER_KHRONOS_validation).");
-        }
-        if cfg!(debug_assertions) && !validation {
-            log::warn!("Vulkan validation layer not found; install the Vulkan SDK to enable it.");
+        let enable_validation_layer = match validation {
+            Validation::Enabled => {
+                if validation_layer_available(&entry) {
+                    log::info!(
+                        target: "vulkan",
+                        "Vulkan validation enabled (VK_LAYER_KHRONOS_validation)."
+                    );
+                    true
+                } else {
+                    log::warn!(
+                        "Vulkan validation layer not found; install the Vulkan SDK to enable it."
+                    );
+                    false
+                }
+            }
+            Validation::Auto | Validation::Disabled => false,
+        };
+
+        let disable_validation_features = validation == Validation::Disabled
+            && instance_extension_available(&entry, None, vk::EXT_VALIDATION_FEATURES_NAME);
+        if disable_validation_features {
+            log::info!(
+                target: "vulkan",
+                "Vulkan validation disabled (VK_EXT_validation_features)."
+            );
         }
 
         let required_extensions = ash_window::enumerate_required_extensions(display.as_raw())
             .expect("Failed to enumerate required Vulkan extensions for window.");
-        // debug_utils for validation and for debugger labels
-        let debug_utils_enabled = validation
-            || (cfg!(debug_assertions) && instance_extension_available(&entry, debug_utils::NAME));
+        // Enable VK_EXT_debug_utils whenever available so debugger object labels work and
+        // validation messages (whether enabled explicitly or via OS Vulkan layer discovery)
+        // route through our logger, independent of `debug_assertions`.
+        let debug_utils_enabled = instance_extension_available(&entry, None, debug_utils::NAME)
+            || (enable_validation_layer
+                && instance_extension_available(&entry, Some(VALIDATION_LAYER), debug_utils::NAME));
+        let attach_messenger = debug_utils_enabled && validation != Validation::Disabled;
 
         let mut ext_names = required_extensions.to_vec();
         let mut layer_names = Vec::new();
         if debug_utils_enabled {
             ext_names.push(debug_utils::NAME.as_ptr());
         }
-        if validation {
+        if disable_validation_features {
+            ext_names.push(vk::EXT_VALIDATION_FEATURES_NAME.as_ptr());
+        }
+        if enable_validation_layer {
             layer_names.push(VALIDATION_LAYER.as_ptr());
         }
 
         // Chaining a messenger create info into the instance create info also reports
         // problems in vkCreateInstance / vkDestroyInstance themselves.
         let mut instance_messenger_ci = messenger_create_info();
+        let disable_all = [vk::ValidationFeatureDisableEXT::ALL];
+        let mut validation_features =
+            vk::ValidationFeaturesEXT::default().disabled_validation_features(&disable_all);
         let mut ici = vk::InstanceCreateInfo::default()
             .application_info(&appinfo)
             .enabled_extension_names(&ext_names)
             .enabled_layer_names(&layer_names);
-        if validation {
+        if attach_messenger {
             ici = ici.push_next(&mut instance_messenger_ci);
+        }
+        if disable_validation_features {
+            ici = ici.push_next(&mut validation_features);
         }
 
         let raw = unsafe { entry.create_instance(&ici, None) }
             .expect("Failed to create Vulkan instance.");
 
-        let debug = validation.then(|| {
+        let debug = attach_messenger.then(|| {
             let loader = debug_utils::Instance::new(&entry, &raw);
             let messenger =
                 unsafe { loader.create_debug_utils_messenger(&messenger_create_info(), None) }
@@ -99,8 +147,8 @@ fn validation_layer_available(entry: &ash::Entry) -> bool {
     })
 }
 
-fn instance_extension_available(entry: &ash::Entry, name: &CStr) -> bool {
-    let exts = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+fn instance_extension_available(entry: &ash::Entry, layer: Option<&CStr>, name: &CStr) -> bool {
+    let exts = unsafe { entry.enumerate_instance_extension_properties(layer) }.unwrap_or_default();
     exts.iter()
         .any(|ext| ext.extension_name_as_c_str().is_ok_and(|n| n == name))
 }

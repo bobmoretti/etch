@@ -1,0 +1,12 @@
+[package]
+name = "etch-2d"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = "0.34.2"
+etch-gpu = { version = "0.1.0", path = "../etch-gpu" }
+
+[build-dependencies]
+etch-gpu-build = { version = "0.1.0", path = "../etch-gpu-build" }

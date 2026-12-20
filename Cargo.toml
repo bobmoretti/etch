@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/etch-gpu",
+    "crates/etch-gpu-build",
+    "crates/etch-text",
+    "crates/etch-2d",
+    "crates/etch-egui",
+]
+
+[profile.dev]
+opt-level = 3
+
+[profile.debug]
+inherits = "dev"
+opt-level = 0

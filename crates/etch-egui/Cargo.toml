@@ -1,0 +1,9 @@
+[package]
+name = "etch-egui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+egui = "0.36"
+egui-ash-renderer = "0.13"
+etch-gpu = { version = "0.1.0", path = "../etch-gpu" }

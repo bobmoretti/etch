@@ -1,0 +1,15 @@
+[package]
+name = "etch-text"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+etagere = "0.3.0"
+fontique = "0.12.0"
+log = "0.4.35"
+swash = "0.2.10"
+etch-gpu = { version = "0.1.0", path = "../etch-gpu" }
+
+[build-dependencies]
+etch-gpu-build = { version = "0.1.0", path = "../etch-gpu-build" }

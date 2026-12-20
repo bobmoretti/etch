@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::ffi::{CStr, c_void};
+use std::panic::catch_unwind;
 
 use ash::{
     ext::debug_utils,
@@ -26,16 +27,17 @@ pub enum Validation {
 }
 
 pub(super) struct Instance {
-    // Keep the Vulkan library open until we've destroyed the device and instance
-    pub entry: ash::Entry,
     pub raw: ash::Instance,
     /// Whether VK_EXT_debug_utils is enabled (object names, messenger).
     pub debug_utils_enabled: bool,
     debug: Option<(debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    // Keep the Vulkan library open until after the device and instance are destroyed.
+    pub entry: ash::Entry,
 }
 
 impl Instance {
     pub fn new(display: DisplayHandle, validation: Validation) -> Self {
+        // SAFETY: Dynamically loads the system Vulkan loader library via ash.
         let entry = unsafe { ash::Entry::load() }.expect("Failed to load Vulkan loader.");
         let appinfo = vk::ApplicationInfo::default()
             .application_name(c"or-ng")
@@ -75,7 +77,11 @@ impl Instance {
         // route through our logger, independent of `debug_assertions`.
         let debug_utils_enabled = instance_extension_available(&entry, None, debug_utils::NAME)
             || (enable_validation_layer
-                && instance_extension_available(&entry, Some(VALIDATION_LAYER), debug_utils::NAME));
+                && instance_extension_available(
+                    &entry,
+                    Some(VALIDATION_LAYER),
+                    debug_utils::NAME,
+                ));
         let attach_messenger = debug_utils_enabled && validation != Validation::Disabled;
 
         let mut ext_names = required_extensions.to_vec();
@@ -107,11 +113,15 @@ impl Instance {
             ici = ici.push_next(&mut validation_features);
         }
 
+        // SAFETY: `ici` and its referenced extension/layer pointers, `instance_messenger_ci`,
+        // and `validation_features` stay alive for the duration of `create_instance`.
         let raw = unsafe { entry.create_instance(&ici, None) }
             .expect("Failed to create Vulkan instance.");
 
         let debug = attach_messenger.then(|| {
             let loader = debug_utils::Instance::new(&entry, &raw);
+            // SAFETY: `raw` was created with VK_EXT_debug_utils enabled and `debug_callback`
+            // has the required `extern "system"` ABI and never unwinds.
             let messenger =
                 unsafe { loader.create_debug_utils_messenger(&messenger_create_info(), None) }
                     .expect("Failed to create debug messenger.");
@@ -119,26 +129,30 @@ impl Instance {
         });
 
         Instance {
-            entry,
             raw,
             debug_utils_enabled,
             debug,
+            entry,
         }
     }
 
     /// Destroys the debug messenger and the instance.
     ///
     /// # Safety
-    /// Every object created from this instance (surface, device, ...) must already be destroyed.
+    /// Every object created from this instance (surface, device, ...) must already be destroyed,
+    /// and this method must be called at most once.
     pub unsafe fn destroy(&mut self) {
         if let Some((loader, messenger)) = self.debug.take() {
+            // SAFETY: `messenger` was created from `self.raw` and has not been destroyed yet.
             unsafe { loader.destroy_debug_utils_messenger(messenger, None) };
         }
+        // SAFETY: Caller guarantees all child objects are already destroyed and this is called once.
         unsafe { self.raw.destroy_instance(None) };
     }
 }
 
 fn validation_layer_available(entry: &ash::Entry) -> bool {
+    // SAFETY: `entry` is a valid loaded Vulkan entry point.
     let layers = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
     layers.iter().any(|layer| {
         layer
@@ -148,6 +162,7 @@ fn validation_layer_available(entry: &ash::Entry) -> bool {
 }
 
 fn instance_extension_available(entry: &ash::Entry, layer: Option<&CStr>, name: &CStr) -> bool {
+    // SAFETY: `entry` is a valid loaded Vulkan entry point and `layer` is an optional static CStr.
     let exts = unsafe { entry.enumerate_instance_extension_properties(layer) }.unwrap_or_default();
     exts.iter()
         .any(|ext| ext.extension_name_as_c_str().is_ok_and(|n| n == name))
@@ -182,22 +197,26 @@ unsafe extern "system" fn debug_callback(
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     _user_data: *mut c_void,
 ) -> vk::Bool32 {
-    let message = unsafe {
-        if data.is_null() || (*data).p_message.is_null() {
-            Cow::from("<no message>")
+    let _ = catch_unwind(|| {
+        // SAFETY: Vulkan passes either null or a valid pointer to callback data whose `p_message`
+        // is either null or a NUL-terminated UTF-8/C string valid for the duration of this call.
+        let message = unsafe {
+            if data.is_null() || (*data).p_message.is_null() {
+                Cow::from("<no message>")
+            } else {
+                CStr::from_ptr((*data).p_message).to_string_lossy()
+            }
+        };
+        let level = if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+            log::Level::Error
+        } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
+            log::Level::Warn
+        } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::INFO) {
+            log::Level::Debug
         } else {
-            CStr::from_ptr((*data).p_message).to_string_lossy()
-        }
-    };
-    let level = if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-        log::Level::Error
-    } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
-        log::Level::Warn
-    } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::INFO) {
-        log::Level::Debug
-    } else {
-        log::Level::Trace
-    };
-    log::log!(target: "vulkan", level, "[{message_type:?}] {message}");
+            log::Level::Trace
+        };
+        log::log!(target: "vulkan", level, "[{message_type:?}] {message}");
+    });
     vk::FALSE
 }

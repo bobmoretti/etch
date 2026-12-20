@@ -31,9 +31,11 @@ impl Bindless {
             .anisotropy_enable(max_anisotropy > 1.0)
             .max_anisotropy(max_anisotropy)
             .max_lod(vk::LOD_CLAMP_NONE);
+        // SAFETY: `device` is a valid logical device with `samplerAnisotropy` enabled.
         let sampler = unsafe { device.raw.create_sampler(&sampler_ci, None) }
             .expect("Failed to create sampler.");
-        device.set_name(sampler, "linear sampler");
+        // SAFETY: `sampler` was just created on `device`.
+        unsafe { device.set_name(sampler, "linear sampler") };
 
         let samplers = [sampler];
         let bindings = [
@@ -62,9 +64,12 @@ impl Bindless {
             .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
             .bindings(&bindings)
             .push_next(&mut flags_ci);
+        // SAFETY: `flags_ci`, `bindings`, `binding_flags`, and `samplers` stay alive across the
+        // call, and required descriptor-indexing features/limits were verified in `Device::new`.
         let layout = unsafe { device.raw.create_descriptor_set_layout(&layout_ci, None) }
             .expect("Failed to create bindless descriptor set layout.");
-        device.set_name(layout, "bindless set layout");
+        // SAFETY: `layout` was just created on `device`.
+        unsafe { device.set_name(layout, "bindless set layout") };
 
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -80,9 +85,11 @@ impl Bindless {
             .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
             .max_sets(1)
             .pool_sizes(&pool_sizes);
+        // SAFETY: `pool_sizes` stays alive across the call; `UPDATE_AFTER_BIND` is supported.
         let pool = unsafe { device.raw.create_descriptor_pool(&pool_ci, None) }
             .expect("Failed to create bindless descriptor pool.");
-        device.set_name(pool, "bindless descriptor pool");
+        // SAFETY: `pool` was just created on `device`.
+        unsafe { device.set_name(pool, "bindless descriptor pool") };
 
         let counts = [MAX_TEXTURES];
         let mut count_ai = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
@@ -92,9 +99,12 @@ impl Bindless {
             .descriptor_pool(pool)
             .set_layouts(&layouts)
             .push_next(&mut count_ai);
+        // SAFETY: `pool` and `layout` belong to `device`, and `count_ai`/`counts`/`layouts` stay
+        // alive across the call.
         let set = unsafe { device.raw.allocate_descriptor_sets(&set_ai) }
             .expect("Failed to allocate bindless descriptor set.")[0];
-        device.set_name(set, "bindless set");
+        // SAFETY: `set` was just allocated on `device`.
+        unsafe { device.set_name(set, "bindless set") };
 
         Self {
             layout,
@@ -124,16 +134,20 @@ impl Bindless {
             .dst_array_element(index)
             .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
             .image_info(&image_info);
+        // SAFETY: Caller guarantees `device` owns `self.set` and `view`, `index < MAX_TEXTURES`
+        // (asserted above), no in-flight draw uses this slot, and updates are externally synced.
         unsafe { device.raw.update_descriptor_sets(&[write], &[]) };
     }
 
     /// # Safety
-    /// The GPU must be idle.
+    /// The GPU must be idle, `device` must own these handles, and this must be called at most once.
     pub unsafe fn destroy(&mut self, device: &Device) {
-        unsafe {
-            device.raw.destroy_descriptor_pool(self.pool, None);
-            device.raw.destroy_descriptor_set_layout(self.layout, None);
-            device.raw.destroy_sampler(self.sampler, None);
-        }
+        // SAFETY: Caller guarantees GPU is idle and `device` owns these handles; destroying the
+        // pool frees its descriptor set, and layout is destroyed before the immutable sampler.
+        unsafe { device.raw.destroy_descriptor_pool(self.pool, None) };
+        // SAFETY: Same as above.
+        unsafe { device.raw.destroy_descriptor_set_layout(self.layout, None) };
+        // SAFETY: Same as above.
+        unsafe { device.raw.destroy_sampler(self.sampler, None) };
     }
 }

@@ -6,15 +6,17 @@
 //! constants. Geometry is read in the shader from buffers passed by address, never bound as
 //! vertex input.
 
+use std::any::Any;
 use std::mem::ManuallyDrop;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub use ash;
 use ash::{khr, vk};
 use bytemuck::Pod;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
-use raw_window_handle::{DisplayHandle, WindowHandle};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 mod bindless;
 mod buffer;
@@ -49,6 +51,8 @@ use timing::FrameTimings;
 /// Maximum number of frames in flight.
 pub const FRAMES_IN_FLIGHT: usize = 2;
 
+static NEXT_CORE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A frame slot and an acquired swapchain image.
 /// Constructed by `prepare_next` after waiting for the slot's previous submission.
 struct Prepared {
@@ -76,7 +80,10 @@ impl RenderSubmissions {
 
     fn record_wait(&mut self, slot: usize) {
         if let Some(submission) = self.pending[slot].take() {
-            // The fence also covers earlier submissions on the same graphics queue.
+            // Slots are waited on in strict FIFO order (`next_slot` alternates through
+            // `0..FRAMES_IN_FLIGHT`), so `submission` is always `completed_through + 1`
+            // and all earlier submissions were already waited on.
+            debug_assert_eq!(submission, self.completed_through + 1);
             self.completed_through = self.completed_through.max(submission);
         }
     }
@@ -107,45 +114,70 @@ pub struct VulkanCore {
     /// Set by resize / SUBOPTIMAL / OUT_OF_DATE; cleared when the swapchain is rebuilt.
     swapchain_dirty: bool,
     timings: FrameTimings,
+    // Retains the native window/display owner until after `VulkanCore::drop` destroys
+    // the Vulkan surface and instance.
+    _window: Box<dyn Any + Send>,
 }
 
 impl VulkanCore {
-    pub fn new(
-        window: WindowHandle,
-        display: DisplayHandle,
+    /// Creates the Vulkan instance, window surface, logical device, swapchain, and resource
+    /// managers. Retains `window` (for example an `Arc<winit::window::Window>`) until after
+    /// `VkSurfaceKHR` is destroyed on drop so the native window and display always outlive the
+    /// surface.
+    pub fn new<W>(
+        window: W,
         width: u32,
         height: u32,
         present_mode: PresentMode,
         validation: Validation,
-    ) -> Self {
-        let instance = Instance::new(display, validation);
+    ) -> Self
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + 'static,
+    {
+        let window_handle = window
+            .window_handle()
+            .expect("Failed to obtain native window handle.");
+        let display_handle = window
+            .display_handle()
+            .expect("Failed to obtain native display handle.");
+        let instance = Instance::new(display_handle, validation);
 
         let surface_loader = khr::surface::Instance::new(&instance.entry, &instance.raw);
+        // SAFETY: `window_handle` and `display_handle` are valid live native handles obtained
+        // from `window`, which is retained inside `VulkanCore` until after `destroy_surface`.
         let surface = unsafe {
             ash_window::create_surface(
                 &instance.entry,
                 &instance.raw,
-                display.as_raw(),
-                window.as_raw(),
+                display_handle.as_raw(),
+                window_handle.as_raw(),
                 None,
             )
         }
         .expect("Failed to create window surface.");
 
         let device = Device::new(&instance, &surface_loader, surface);
-        device.set_name(instance.raw.handle(), "instance");
-        device.set_name(surface, "window surface");
+        // SAFETY: `instance.raw` and `surface` are valid live handles belonging to this instance.
+        unsafe {
+            device.set_name(instance.raw.handle(), "instance");
+            device.set_name(surface, "window surface");
+        }
 
-        let mut allocator = Allocator::new(&AllocatorCreateDesc {
-            instance: instance.raw.clone(),
-            device: device.raw.clone(),
-            physical_device: device.gpu,
-            debug_settings: Default::default(),
-            buffer_device_address: true,
-            allocation_sizes: Default::default(),
-        })
-        .expect("Failed to create GPU allocator.");
+        // Wrap in ManuallyDrop immediately so a panic during subsequent init cannot drop the
+        // allocator while an earlier MappedArena still holds a live Allocation.
+        let mut allocator = ManuallyDrop::new(
+            Allocator::new(&AllocatorCreateDesc {
+                instance: instance.raw.clone(),
+                device: device.raw.clone(),
+                physical_device: device.gpu,
+                debug_settings: Default::default(),
+                buffer_device_address: true,
+                allocation_sizes: Default::default(),
+            })
+            .expect("Failed to create GPU allocator."),
+        );
 
+        let core_id = NEXT_CORE_ID.fetch_add(1, Ordering::Relaxed);
         let window_extent = vk::Extent2D { width, height };
         let swapchain = Swapchain::new(
             &instance.raw,
@@ -155,11 +187,12 @@ impl VulkanCore {
             window_extent,
             present_mode,
         );
+        let swapchain_dirty = swapchain.handle == vk::SwapchainKHR::null();
         log::info!("Present mode: {:?}", swapchain.present_mode);
 
         let frames: [Frame; FRAMES_IN_FLIGHT] =
             std::array::from_fn(|idx| Frame::new(idx as u32, &device));
-        let textures = Textures::new(&device);
+        let textures = Textures::new(core_id, &device);
         let mapped_arena_capacity = MappedArena::INITIAL_CAPACITY;
         let mapped_arenas = std::array::from_fn(|slot| {
             Some(MappedArena::new(
@@ -170,27 +203,28 @@ impl VulkanCore {
             ))
         });
         let bindless = Bindless::new(&device);
-        let pipelines = Pipelines::new(swapchain.format.format);
+        let pipelines = Pipelines::new(core_id, swapchain.format.format);
 
         VulkanCore {
             instance,
             surface_loader,
             surface,
             device,
-            allocator: ManuallyDrop::new(allocator),
+            allocator,
             swapchain,
             frames,
             submissions: RenderSubmissions::default(),
             next: None,
             textures,
-            buffers: Buffers::new(),
+            buffers: Buffers::new(core_id),
             mapped_arenas,
             mapped_arena_capacity,
             bindless,
             pipelines,
             window_extent,
-            swapchain_dirty: false,
+            swapchain_dirty,
             timings: FrameTimings::new(),
+            _window: Box::new(window),
         }
     }
 
@@ -222,6 +256,7 @@ impl VulkanCore {
 
     /// Blocks until the GPU has finished everything submitted so far.
     pub fn wait_idle(&self) {
+        // SAFETY: `self.device` is live and `VulkanCore` is `!Sync`, so no concurrent submit runs.
         unsafe { self.device.raw.device_wait_idle() }.expect("Failed to wait for device idle.");
     }
 
@@ -239,20 +274,24 @@ impl VulkanCore {
 
     /// Rebuilds the swapchain at the current window size, giving up any image held in `next`.
     /// Waits for the device to go idle, so nothing in flight still references the old images.
-    fn recreate_swapchain(&mut self) -> Result<(), vk::Result> {
+    /// Returns `false` if the surface currently reports a zero extent (e.g. minimized race).
+    fn recreate_swapchain(&mut self) -> Result<bool, vk::Result> {
         // A resize or present-mode change can invalidate the image acquired after the
         // previous frame. Make sure to consume the acquisition semaphore's signal,
         // since we're skipping the render submission that would normally wait on it.
         if let Some(Prepared { slot, .. }) = self.next.take() {
             self.frames[slot].consume_acquire(&self.device)?;
         }
-        self.swapchain_dirty = false;
-        self.swapchain.recreate(
+        if !self.swapchain.recreate(
             &self.device,
             &self.surface_loader,
             self.surface,
             self.window_extent,
-        );
+        ) {
+            self.swapchain_dirty = true;
+            return Ok(false);
+        }
+        self.swapchain_dirty = false;
         log::debug!(
             "Recreated swapchain at {}x{}, {:?}",
             self.swapchain.extent.width,
@@ -260,12 +299,13 @@ impl VulkanCore {
             self.swapchain.present_mode
         );
         let format = self.swapchain.format.format;
-        // Recreating the swapchain waited for the device to go idle.
+        // SAFETY: `swapchain.recreate` waited for the device to go idle, so no GPU work uses
+        // the old pipelines.
         unsafe {
             self.pipelines
                 .set_format(&self.device, &self.bindless, format)
         };
-        Ok(())
+        Ok(true)
     }
 
     /// Starts loading a KTX2 texture in the background; see [`VulkanCore::texture`].
@@ -294,6 +334,9 @@ impl VulkanCore {
             self.textures
                 .create_immediate(&self.device, &mut self.allocator, desc, pixels);
         for (slot, view) in self.textures.take_ready() {
+            // SAFETY: Upload completed on the timeline semaphore before `take_ready`, `slot` is
+            // freshly allocated (unused by in-flight draws), and descriptor updates run on the
+            // render thread only.
             unsafe { self.bindless.write_texture(&self.device, slot, view) };
         }
         handle
@@ -344,9 +387,13 @@ impl VulkanCore {
         clear_color: [f32; 4],
         draw: impl FnOnce(&mut Pass),
     ) -> Result<(), vk::Result> {
-        // A zero-sized swapchain is invalid; the rebuild waits until the window is restored.
-        if self.swapchain_dirty && !self.is_minimized() {
-            self.recreate_swapchain()?;
+        // A zero-sized swapchain is invalid; wait until the window is restored without
+        // rendering or presenting any stale prepared image.
+        if self.is_minimized() {
+            return Ok(());
+        }
+        if self.swapchain_dirty && !self.recreate_swapchain()? {
+            return Ok(());
         }
         if self.next.is_none() {
             self.prepare_next()?;
@@ -360,11 +407,33 @@ impl VulkanCore {
             return Ok(());
         };
 
+        // If `draw` (or recording) panics before `frame.submit`, consume the pending acquire
+        // semaphore signal so `VulkanCore::drop` does not destroy an in-use semaphore and
+        // caught panics leave `render_fence` signaled on the next wait.
+        struct AcquireGuard<'a> {
+            device: &'a Device,
+            frame: &'a Frame,
+            armed: bool,
+        }
+        impl Drop for AcquireGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.frame.consume_acquire(self.device);
+                }
+            }
+        }
+        let mut acquire_guard = AcquireGuard {
+            device: &self.device,
+            frame: &self.frames[slot],
+            armed: true,
+        };
+
         let t0 = Instant::now();
         // prepare_next waited for this slot's fence; its arena can now be replaced or reset.
         if let Some(mapped_arena) =
             self.mapped_arenas[slot].take_if(|a| a.capacity() < self.mapped_arena_capacity)
         {
+            // SAFETY: `prepare_next` waited on `frames[slot]`'s fence, so no GPU work uses this arena.
             unsafe { mapped_arena.destroy(&self.device, &mut self.allocator) };
         }
         let mapped_arena = self.mapped_arenas[slot].get_or_insert_with(|| {
@@ -406,6 +475,8 @@ impl VulkanCore {
             min_depth: 0.0,
             max_depth: 1.0,
         };
+        // SAFETY: `cmd` is recording on `self.device`, `img.view` is live in
+        // `COLOR_ATTACHMENT_OPTIMAL`, and `attachments`/`rendering` stay alive across the call.
         unsafe {
             self.device.raw.cmd_begin_rendering(cmd, &rendering);
             self.device.raw.cmd_set_viewport(cmd, 0, &[viewport]);
@@ -421,22 +492,40 @@ impl VulkanCore {
             textures: &self.textures,
             buffers: &self.buffers,
             mapped_arena,
+            bound_pipeline: None,
         });
         if mapped_arena.used() > self.mapped_arena_capacity {
-            self.mapped_arena_capacity = mapped_arena.used().next_power_of_two();
+            self.mapped_arena_capacity = mapped_arena
+                .used()
+                .checked_next_power_of_two()
+                .expect("Mapped arena capacity overflow.");
             log::debug!(
                 "Growing mapped arena capacity to {} KiB",
                 self.mapped_arena_capacity / 1024
             );
         }
+        mapped_arena.flush(&self.device);
+        // SAFETY: `cmd` is inside the dynamic render pass started above.
         unsafe { self.device.raw.cmd_end_rendering(cmd) };
         img.transition(&self.device, cmd, ImageState::PRESENT);
+
+        acquire_guard.armed = false;
+        drop(acquire_guard);
 
         frame.submit(&self.device, img.render_done);
         self.submissions.record_submit(slot);
         let t_sub = Instant::now();
-        if self.swapchain.present(self.device.queue, img)? {
-            self.swapchain_dirty = true;
+        match self.swapchain.present(self.device.queue, img) {
+            Ok(suboptimal) => {
+                if suboptimal {
+                    self.swapchain_dirty = true;
+                }
+            }
+            Err(err) => {
+                // `render_done` was signaled by `frame.submit` and may not have been waited on.
+                self.swapchain_dirty = true;
+                return Err(err);
+            }
         }
         let t_pres = Instant::now();
         let [t_wait, t_acq] = self.prepare_next()?;
@@ -478,40 +567,59 @@ impl VulkanCore {
             .retire(&self.device, &mut self.allocator, completed_through);
         let t_wait = Instant::now();
         let acquired = self.swapchain.acquire(self.frames[slot].image_acq_sem)?;
-        // If acquisition fails, leave `next` empty so render_frame skips recording
-        // and retries after rebuilding the swapchain.
-        self.swapchain_dirty |= acquired.is_none();
-        self.next = acquired.map(|image| Prepared { slot, image });
+        // If acquisition fails or reports suboptimal, rebuild before the next frame.
+        match acquired {
+            Some((image, suboptimal)) => {
+                self.swapchain_dirty |= suboptimal;
+                self.next = Some(Prepared { slot, image });
+            }
+            None => {
+                self.swapchain_dirty = true;
+                self.next = None;
+            }
+        }
         Ok([t_wait, Instant::now()])
     }
 }
 
 impl Drop for VulkanCore {
     fn drop(&mut self) {
-        // The allocator and device can only be freed once all other GPU resources have been freed.
-        unsafe {
-            // `next` may contain an acquired swapchain image, so consume the
-            // acquisition semaphore before destroying it.
-            if let Some(prepared) = self.next.take() {
-                let _ = self.frames[prepared.slot].consume_acquire(&self.device);
-            }
-            let _ = self.device.raw.device_wait_idle();
-            self.textures.destroy(&self.device, &mut self.allocator);
-            self.buffers.destroy(&self.device, &mut self.allocator);
-            for mapped_arena in self.mapped_arenas.iter_mut().filter_map(Option::take) {
-                mapped_arena.destroy(&self.device, &mut self.allocator);
-            }
-            self.pipelines.destroy(&self.device);
-            self.bindless.destroy(&self.device);
-            for frame in &mut self.frames {
-                frame.destroy(&self.device);
-            }
-            self.swapchain.destroy(&self.device);
-            ManuallyDrop::drop(&mut self.allocator);
-            self.device.destroy();
-            self.surface_loader.destroy_surface(self.surface, None);
-            self.instance.destroy();
+        // `next` may contain an acquired swapchain image, so consume the
+        // acquisition semaphore before waiting for idle and destroying it.
+        if let Some(prepared) = self.next.take() {
+            let _ = self.frames[prepared.slot].consume_acquire(&self.device);
         }
+        // SAFETY: `self.device` is live and exclusively owned during drop.
+        let _ = unsafe { self.device.raw.device_wait_idle() };
+
+        // SAFETY: The GPU is now idle, and all resources below belong to `self.device` /
+        // `self.allocator` and are destroyed in strict Vulkan dependency order.
+        unsafe { self.textures.destroy(&self.device, &mut self.allocator) };
+        // SAFETY: GPU is idle; buffers are freed before allocator and device.
+        unsafe { self.buffers.destroy(&self.device, &mut self.allocator) };
+        for mapped_arena in self.mapped_arenas.iter_mut().filter_map(Option::take) {
+            // SAFETY: GPU is idle; arenas are freed before allocator and device.
+            unsafe { mapped_arena.destroy(&self.device, &mut self.allocator) };
+        }
+        // SAFETY: GPU is idle; pipelines are destroyed before the bindless layout they reference.
+        unsafe { self.pipelines.destroy(&self.device) };
+        // SAFETY: GPU is idle and pipelines referencing the bindless layout are destroyed.
+        unsafe { self.bindless.destroy(&self.device) };
+        for frame in &mut self.frames {
+            // SAFETY: GPU is idle and any pending acquire semaphore was consumed above.
+            unsafe { frame.destroy(&self.device) };
+        }
+        // SAFETY: GPU is idle; swapchain is destroyed before device and surface.
+        unsafe { self.swapchain.destroy(&self.device) };
+        // SAFETY: Every `Allocation` has been freed above; `self.allocator` is dropped once
+        // here before `self.device` is destroyed.
+        unsafe { ManuallyDrop::drop(&mut self.allocator) };
+        // SAFETY: All device-owned resources and the allocator have been destroyed.
+        unsafe { self.device.destroy() };
+        // SAFETY: Swapchain and device are destroyed; `_window` stays alive until after drop returns.
+        unsafe { self.surface_loader.destroy_surface(self.surface, None) };
+        // SAFETY: Device and surface are destroyed; `instance.entry` stays alive until field drop.
+        unsafe { self.instance.destroy() };
     }
 }
 

@@ -29,7 +29,10 @@ impl ImageState {
 
     pub const SHADER_READ: Self = Self {
         layout: vk::ImageLayout::READ_ONLY_OPTIMAL,
-        stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+        stage: vk::PipelineStageFlags2::from_raw(
+            vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw(),
+        ),
         access: vk::AccessFlags2::SHADER_SAMPLED_READ,
     };
 
@@ -90,6 +93,7 @@ pub(super) fn transition(
                 .layer_count(vk::REMAINING_ARRAY_LAYERS),
         )];
     let dep = vk::DependencyInfo::default().image_memory_barriers(&barrier);
+    // SAFETY: `cmd` is a recording command buffer from `device` and `image` is a live image from `device`.
     unsafe { device.raw.cmd_pipeline_barrier2(cmd, &dep) };
 }
 

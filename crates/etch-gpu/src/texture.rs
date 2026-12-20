@@ -21,12 +21,13 @@ pub struct Texture {
 
 impl Texture {
     /// # Safety
-    /// The GPU must no longer be using the texture.
+    /// The GPU must no longer be using the texture, and `device`/`allocator` must own it.
     unsafe fn destroy(self, device: &Device, allocator: &mut Allocator) {
-        unsafe {
-            device.raw.destroy_image_view(self.view, None);
-            device.raw.destroy_image(self.image, None);
-        }
+        // SAFETY: Caller guarantees the GPU is no longer using `self.view` or `self.image`
+        // and `device` owns them; view is destroyed before image and memory.
+        unsafe { device.raw.destroy_image_view(self.view, None) };
+        // SAFETY: Same as above.
+        unsafe { device.raw.destroy_image(self.image, None) };
         allocator
             .free(self.allocation)
             .expect("Failed to free texture memory.");
@@ -75,6 +76,7 @@ pub struct TextureDesc<'a> {
 /// Unloading the texture invalidates the handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureHandle {
+    core_id: u64,
     index: u32,
     generation: u32,
 }
@@ -93,4 +95,6 @@ pub enum TextureError {
     Corrupt(String),
     #[error("the fill closure panicked")]
     FillPanicked,
+    #[error("texture worker panicked")]
+    WorkerPanicked,
 }

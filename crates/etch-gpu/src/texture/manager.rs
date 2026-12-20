@@ -15,6 +15,7 @@ use ash::vk;
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator};
 
+use super::super::bindless::MAX_TEXTURES;
 use super::super::device::Device;
 use super::super::image::{self, ImageState};
 use super::ktx::{self, Layout, Level};
@@ -24,6 +25,7 @@ use super::{Texture, TextureDesc, TextureError, TextureHandle};
 type Fill = Box<dyn FnOnce(&mut [u8]) + Send>;
 
 pub(in super::super) struct Textures {
+    core_id: u64,
     slots: Vec<Slot>,
     free_slots: Vec<u32>,
     /// Queue of the KTX2 loader thread.
@@ -59,6 +61,7 @@ enum State {
 struct Staging {
     buffer: vk::Buffer,
     allocation: Allocation,
+    size: u64,
 }
 
 struct Job {
@@ -93,21 +96,26 @@ struct Upload {
 }
 
 impl Textures {
-    pub fn new(device: &Device) -> Self {
+    pub fn new(core_id: u64, device: &Device) -> Self {
         let pool_ci = vk::CommandPoolCreateInfo::default()
             .queue_family_index(device.queue_family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+        // SAFETY: `device.queue_family` is a valid graphics queue family on `device`.
         let pool = unsafe { device.raw.create_command_pool(&pool_ci, None) }
             .expect("Failed to create texture upload command pool.");
-        device.set_name(pool, "texture upload command pool");
+        // SAFETY: `pool` was just created on `device`.
+        unsafe { device.set_name(pool, "texture upload command pool") };
 
         let mut type_ci = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(0);
         let semaphore_ci = vk::SemaphoreCreateInfo::default().push_next(&mut type_ci);
+        // SAFETY: Timeline semaphores were verified and enabled in `Device::new`, and `type_ci`
+        // lives across the call.
         let timeline = unsafe { device.raw.create_semaphore(&semaphore_ci, None) }
             .expect("Failed to create texture upload semaphore.");
-        device.set_name(timeline, "texture upload timeline");
+        // SAFETY: `timeline` was just created on `device`.
+        unsafe { device.set_name(timeline, "texture upload timeline") };
 
         let (done_tx, done) = mpsc::channel();
         let spawn = |name: &str| {
@@ -123,6 +131,7 @@ impl Textures {
         let (fills, filler) = spawn("texture fill");
 
         Self {
+            core_id,
             slots: Vec::new(),
             free_slots: Vec::new(),
             loads: Some(loads),
@@ -150,7 +159,8 @@ impl Textures {
     ) -> TextureHandle {
         let started = Instant::now();
         let handle = self.alloc_slot(name, State::Loading { started });
-        let prepared = prepare_file_load(path);
+        let max_dim = device.properties.limits.max_image_dimension2_d;
+        let prepared = prepare_file_load(path, max_dim);
         match prepared {
             Ok((format, layout, source)) => {
                 let staging = Staging::new(
@@ -177,7 +187,7 @@ impl Textures {
     }
 
     /// Calls `fill` in the background to write the pixel data.
-    /// Both dimensions in `desc` must be greater than zero.
+    /// Both dimensions in `desc` must be greater than zero and within device limits.
     /// If `fill` panics, we log the error and `get(handle)` keeps returning `None`.
     pub fn create(
         &mut self,
@@ -186,18 +196,13 @@ impl Textures {
         desc: &TextureDesc,
         fill: Fill,
     ) -> TextureHandle {
-        assert!(
-            desc.width > 0 && desc.height > 0,
-            "Texture {} has no pixels.",
-            desc.name
-        );
+        let len = validate_texture_desc(device, desc);
         let started = Instant::now();
         let handle = self.alloc_slot(desc.name, State::Loading { started });
         let extent = vk::Extent2D {
             width: desc.width,
             height: desc.height,
         };
-        let len = desc.width as u64 * desc.height as u64 * desc.format.bytes_per_pixel();
         let layout = Layout {
             extent,
             levels: vec![Level {
@@ -233,12 +238,7 @@ impl Textures {
         desc: &TextureDesc,
         pixels: &[u8],
     ) -> TextureHandle {
-        assert!(
-            desc.width > 0 && desc.height > 0,
-            "Texture {} has no pixels.",
-            desc.name
-        );
-        let len = desc.width as u64 * desc.height as u64 * desc.format.bytes_per_pixel();
+        let len = validate_texture_desc(device, desc);
         assert_eq!(
             pixels.len() as u64,
             len,
@@ -263,11 +263,7 @@ impl Textures {
             staging_size: len,
         };
         let mut staging = Staging::new(device, allocator, len, &format!("{} staging", desc.name));
-        let dst = staging
-            .allocation
-            .mapped_slice_mut()
-            .expect("Staging buffer memory is mapped.");
-        dst[..pixels.len()].copy_from_slice(pixels);
+        staging.write(pixels);
 
         let job = Job {
             handle,
@@ -284,6 +280,8 @@ impl Textures {
         let wait_info = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&values);
+        // SAFETY: `self.timeline` is a live timeline semaphore owned by `device`, and
+        // `semaphores`/`values` live across the call.
         unsafe { device.raw.wait_semaphores(&wait_info, u64::MAX) }
             .expect("Failed to wait for immediate texture upload.");
 
@@ -298,6 +296,10 @@ impl Textures {
     }
 
     pub fn get(&self, handle: TextureHandle) -> Option<&Texture> {
+        assert_eq!(
+            handle.core_id, self.core_id,
+            "TextureHandle belongs to a different VulkanCore."
+        );
         match &self.slots.get(handle.index as usize)? {
             Slot {
                 generation,
@@ -340,12 +342,14 @@ impl Textures {
     pub fn update(&mut self, device: &Device, allocator: &mut Allocator) {
         while let Ok(Done { job, result }) = self.done.try_recv() {
             if !self.is_current(job.handle) {
+                // SAFETY: `job.staging` was never submitted to the GPU.
                 unsafe { job.staging.free(device, allocator) };
                 continue;
             }
             match result {
                 Ok(()) => self.submit_upload(device, allocator, job),
                 Err(err) => {
+                    // SAFETY: `job.staging` was never submitted to the GPU.
                     unsafe { job.staging.free(device, allocator) };
                     self.fail(job.handle, err);
                 }
@@ -355,6 +359,7 @@ impl Textures {
         if self.uploads.is_empty() {
             return;
         }
+        // SAFETY: `self.timeline` is a live timeline semaphore owned by `device`.
         let completed = unsafe { device.raw.get_semaphore_counter_value(self.timeline) }
             .expect("Failed to read texture upload semaphore.");
         let (finished, pending) = std::mem::take(&mut self.uploads)
@@ -374,6 +379,8 @@ impl Textures {
             if *free_after <= completed_through {
                 let (texture, _) = self.retired.swap_remove(i);
                 self.free_slots.push(texture.slot);
+                // SAFETY: Every render submission that could reference `texture` finished at
+                // or before `completed_through`.
                 unsafe { texture.destroy(device, allocator) };
             } else {
                 i += 1;
@@ -385,7 +392,8 @@ impl Textures {
     /// and upload resources.
     ///
     /// # Safety
-    /// The GPU must be idle.
+    /// The GPU must be idle, `device`/`allocator` must own these resources, and this must be
+    /// called at most once.
     pub unsafe fn destroy(&mut self, device: &Device, allocator: &mut Allocator) {
         self.loads = None;
         self.fills = None;
@@ -394,33 +402,41 @@ impl Textures {
                 log::error!("Texture worker thread panicked.");
             }
         }
-        unsafe {
-            while let Ok(done) = self.done.try_recv() {
-                done.job.staging.free(device, allocator);
-            }
-            for upload in self.uploads.drain(..) {
-                upload.staging.free(device, allocator);
-                device.raw.destroy_image(upload.image, None);
-                allocator
-                    .free(upload.allocation)
-                    .expect("Failed to free texture memory.");
-            }
-            for slot in &mut self.slots {
-                if let State::Ready(texture) = std::mem::replace(&mut slot.state, State::Free) {
-                    texture.destroy(device, allocator);
-                }
-            }
-            for (texture, _) in self.retired.drain(..) {
-                texture.destroy(device, allocator);
-            }
-            // Destroying the pool frees any upload command buffers too.
-            device.raw.destroy_command_pool(self.pool, None);
-            device.raw.destroy_semaphore(self.timeline, None);
+        while let Ok(done) = self.done.try_recv() {
+            // SAFETY: Workers have exited and this staging buffer was never submitted to the GPU.
+            unsafe { done.job.staging.free(device, allocator) };
         }
+        for upload in self.uploads.drain(..) {
+            // SAFETY: Caller guarantees the GPU is idle.
+            unsafe { upload.staging.free(device, allocator) };
+            // SAFETY: Caller guarantees the GPU is idle and `device` owns `upload.image`.
+            unsafe { device.raw.destroy_image(upload.image, None) };
+            allocator
+                .free(upload.allocation)
+                .expect("Failed to free texture memory.");
+        }
+        for slot in &mut self.slots {
+            if let State::Ready(texture) = std::mem::replace(&mut slot.state, State::Free) {
+                // SAFETY: Caller guarantees the GPU is idle.
+                unsafe { texture.destroy(device, allocator) };
+            }
+        }
+        for (texture, _) in self.retired.drain(..) {
+            // SAFETY: Caller guarantees the GPU is idle.
+            unsafe { texture.destroy(device, allocator) };
+        }
+        // SAFETY: Caller guarantees the GPU is idle; destroying the pool frees its command buffers.
+        unsafe { device.raw.destroy_command_pool(self.pool, None) };
+        // SAFETY: Caller guarantees the GPU is idle and `device` owns `self.timeline`.
+        unsafe { device.raw.destroy_semaphore(self.timeline, None) };
     }
 
     fn alloc_slot(&mut self, name: &str, state: State) -> TextureHandle {
         let index = self.free_slots.pop().unwrap_or_else(|| {
+            assert!(
+                (self.slots.len() as u32) < MAX_TEXTURES,
+                "Exceeded maximum simultaneous textures ({MAX_TEXTURES})."
+            );
             self.slots.push(Slot {
                 generation: 0,
                 name: String::new(),
@@ -432,12 +448,17 @@ impl Textures {
         slot.name = name.to_owned();
         slot.state = state;
         TextureHandle {
+            core_id: self.core_id,
             index,
             generation: slot.generation,
         }
     }
 
     fn is_current(&self, handle: TextureHandle) -> bool {
+        assert_eq!(
+            handle.core_id, self.core_id,
+            "TextureHandle belongs to a different VulkanCore."
+        );
         self.slots
             .get(handle.index as usize)
             .is_some_and(|slot| slot.generation == handle.generation)
@@ -475,8 +496,13 @@ impl Textures {
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        // Make worker/CPU writes to staging memory visible to the GPU if memory is non-coherent.
+        device.flush_if_non_coherent(&staging.allocation);
+
+        // SAFETY: Dimensions (1..=max_image_dimension2_d) and mip_levels were validated before submit.
         let image = unsafe { device.raw.create_image(&image_ci, None) }
             .expect("Failed to create texture image.");
+        // SAFETY: `image` was just created on `device`.
         let requirements = unsafe { device.raw.get_image_memory_requirements(image) };
         let allocation = allocator
             .allocate(&AllocationCreateDesc {
@@ -487,23 +513,28 @@ impl Textures {
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
             })
             .expect("Failed to allocate texture memory.");
+        // SAFETY: `image` is unbound and `allocation` satisfies `requirements` on `device`.
         unsafe {
             device
                 .raw
                 .bind_image_memory(image, allocation.memory(), allocation.offset())
         }
         .expect("Failed to bind texture memory.");
-        device.set_name(image, &name);
+        // SAFETY: `image` was just created on `device`.
+        unsafe { device.set_name(image, &name) };
 
         let cmd_ai = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.pool)
             .command_buffer_count(1);
+        // SAFETY: `self.pool` is owned by `device` and accessed exclusively on the render thread.
         let cmd = unsafe { device.raw.allocate_command_buffers(&cmd_ai) }
             .expect("Failed to allocate texture upload command buffer.")[0];
-        device.set_name(cmd, &format!("{name} upload"));
+        // SAFETY: `cmd` was just allocated on `device`.
+        unsafe { device.set_name(cmd, &format!("{name} upload")) };
 
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` is in the initial state.
         unsafe { device.raw.begin_command_buffer(cmd, &begin_info) }
             .expect("Failed to begin texture upload command buffer.");
         let color = vk::ImageAspectFlags::COLOR;
@@ -535,6 +566,8 @@ impl Textures {
                     })
             })
             .collect();
+        // SAFETY: `cmd` is recording, `staging.buffer` holds all mip regions, and `image` is in
+        // `TRANSFER_DST_OPTIMAL` layout.
         unsafe {
             device.raw.cmd_copy_buffer_to_image(
                 cmd,
@@ -552,6 +585,7 @@ impl Textures {
             ImageState::TRANSFER_DST,
             ImageState::SHADER_READ,
         );
+        // SAFETY: `cmd` is recording.
         unsafe { device.raw.end_command_buffer(cmd) }
             .expect("Failed to end texture upload command buffer.");
 
@@ -564,6 +598,8 @@ impl Textures {
         let submit_info = vk::SubmitInfo2::default()
             .command_buffer_infos(&cmd_info)
             .signal_semaphore_infos(&signal_info);
+        // SAFETY: `cmd` is executable, `self.timeline` is a live timeline semaphore, and
+        // `self.last_signal` strictly increases on each submission.
         unsafe {
             device
                 .raw
@@ -585,15 +621,17 @@ impl Textures {
     }
 
     fn finish_upload(&mut self, device: &Device, allocator: &mut Allocator, upload: Upload) {
-        unsafe {
-            device.raw.free_command_buffers(self.pool, &[upload.cmd]);
-            upload.staging.free(device, allocator);
-        }
+        // SAFETY: The timeline semaphore reached `upload.signal`, so `upload.cmd` and
+        // `upload.staging` are no longer in use by the GPU.
+        unsafe { device.raw.free_command_buffers(self.pool, &[upload.cmd]) };
+        // SAFETY: Same as above.
+        unsafe { upload.staging.free(device, allocator) };
 
         let slot = &mut self.slots[upload.handle.index as usize];
         let started = match slot.state {
             State::Loading { started } if slot.generation == upload.handle.generation => started,
             _ => {
+                // SAFETY: The upload completed on the GPU and the texture was never exposed to draws.
                 unsafe { device.raw.destroy_image(upload.image, None) };
                 allocator
                     .free(upload.allocation)
@@ -613,9 +651,11 @@ impl Textures {
                 base_array_layer: 0,
                 layer_count: 1,
             });
+        // SAFETY: `upload.image` is a live 2D image created with `upload.format` and `upload.mip_levels`.
         let view = unsafe { device.raw.create_image_view(&view_ci, None) }
             .expect("Failed to create texture image view.");
-        device.set_name(view, &format!("{} view", slot.name));
+        // SAFETY: `view` was just created on `device`.
+        unsafe { device.set_name(view, &format!("{} view", slot.name)) };
 
         log::info!(
             "Loaded texture {} ({}x{}, {} mips) in {:.0?}",
@@ -639,12 +679,15 @@ impl Textures {
 
 impl Staging {
     fn new(device: &Device, allocator: &mut Allocator, size: u64, name: &str) -> Self {
+        assert!(size > 0, "Staging buffer {name} must have non-zero size.");
         let buffer_ci = vk::BufferCreateInfo::default()
             .size(size)
             .usage(vk::BufferUsageFlags::TRANSFER_SRC)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: `device` is a valid logical device and `size > 0` (asserted above).
         let buffer = unsafe { device.raw.create_buffer(&buffer_ci, None) }
             .expect("Failed to create staging buffer.");
+        // SAFETY: `buffer` was just created on `device`.
         let requirements = unsafe { device.raw.get_buffer_memory_requirements(buffer) };
         let allocation = allocator
             .allocate(&AllocationCreateDesc {
@@ -655,19 +698,48 @@ impl Staging {
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
             })
             .expect("Failed to allocate staging memory.");
+        // SAFETY: `buffer` is unbound and `allocation` satisfies `requirements` on `device`.
         unsafe {
             device
                 .raw
                 .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())
         }
         .expect("Failed to bind staging memory.");
-        device.set_name(buffer, name);
-        Self { buffer, allocation }
+        // SAFETY: `buffer` was just created on `device`.
+        unsafe { device.set_name(buffer, name) };
+        Self {
+            buffer,
+            allocation,
+            size,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        assert!(
+            bytes.len() as u64 <= self.size,
+            "Staging write ({} bytes) exceeds buffer size ({} bytes).",
+            bytes.len(),
+            self.size
+        );
+        if bytes.is_empty() {
+            return;
+        }
+        let dst = self
+            .allocation
+            .mapped_ptr()
+            .expect("Staging memory is host-visible.")
+            .cast::<u8>();
+        // SAFETY: `dst` points to `self.size` bytes of mapped memory exclusively owned via
+        // `&mut self`, `bytes.len() <= self.size`, and `bytes` is a non-overlapping host slice.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_ptr(), bytes.len());
+        }
     }
 
     /// # Safety
-    /// The GPU must no longer be using the buffer.
+    /// The GPU must no longer be using the buffer, and `device`/`allocator` must own it.
     unsafe fn free(self, device: &Device, allocator: &mut Allocator) {
+        // SAFETY: Caller guarantees the GPU is no longer using `self.buffer` and `device` owns it.
         unsafe { device.raw.destroy_buffer(self.buffer, None) };
         allocator
             .free(self.allocation)
@@ -675,11 +747,36 @@ impl Staging {
     }
 }
 
+fn validate_texture_desc(device: &Device, desc: &TextureDesc) -> u64 {
+    let max_dim = device.properties.limits.max_image_dimension2_d;
+    assert!(
+        desc.width > 0 && desc.height > 0,
+        "Texture {} has no pixels.",
+        desc.name
+    );
+    assert!(
+        desc.width <= max_dim && desc.height <= max_dim,
+        "Texture {} ({}x{}) exceeds max 2D image dimension ({max_dim}).",
+        desc.name,
+        desc.width,
+        desc.height,
+    );
+    (desc.width as u64)
+        .checked_mul(desc.height as u64)
+        .and_then(|pixels| pixels.checked_mul(desc.format.bytes_per_pixel()))
+        .expect("Texture byte size overflow.")
+}
+
 fn run_worker(jobs: Receiver<Job>, done: Sender<Done>) {
     let mut decompressor =
         zstd::bulk::Decompressor::new().expect("Failed to create zstd decompressor.");
     for mut job in jobs {
-        let result = produce(&mut decompressor, &mut job);
+        // Catch any panic during decode/copy so the worker stays alive and always returns
+        // `job` (with its `Staging` allocation) to the render thread for cleanup.
+        let result = match catch_unwind(AssertUnwindSafe(|| produce(&mut decompressor, &mut job))) {
+            Ok(res) => res,
+            Err(_) => Err(TextureError::WorkerPanicked),
+        };
         if done.send(Done { job, result }).is_err() {
             return;
         }
@@ -692,7 +789,9 @@ fn run_worker(jobs: Receiver<Job>, done: Sender<Done>) {
 /// Uses a temporary buffer because decompression and pixel generation may
 /// read previously written pixels. CPU reads from staging memory can be slow.
 fn produce(decompressor: &mut zstd::bulk::Decompressor, job: &mut Job) -> Result<(), TextureError> {
-    let mut pixels = vec![0u8; job.layout.staging_size as usize];
+    let staging_len = usize::try_from(job.layout.staging_size)
+        .map_err(|_| TextureError::Corrupt("staging size exceeds addressable memory".into()))?;
+    let mut pixels = vec![0u8; staging_len];
     match std::mem::replace(&mut job.source, Source::Ktx(PathBuf::new())) {
         Source::Ktx(path) => {
             let file = std::fs::read(&path)?;
@@ -707,12 +806,7 @@ fn produce(decompressor: &mut zstd::bulk::Decompressor, job: &mut Job) -> Result
             filled.map_err(|_| TextureError::FillPanicked)?;
         }
     }
-    let staging = job
-        .staging
-        .allocation
-        .mapped_slice_mut()
-        .expect("Staging memory is host-visible.");
-    staging[..pixels.len()].copy_from_slice(&pixels);
+    job.staging.write(&pixels);
     Ok(())
 }
 
@@ -720,16 +814,19 @@ const KTX2_MAGIC: [u8; 12] = [
     0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
 ];
 
-fn prepare_file_load(path: &Path) -> Result<(vk::Format, Layout, Source), TextureError> {
+fn prepare_file_load(
+    path: &Path,
+    max_dim: u32,
+) -> Result<(vk::Format, Layout, Source), TextureError> {
     let mut magic = [0u8; 12];
     let mut file = File::open(path)?;
     let n = file.read(&mut magic)?;
     if n == KTX2_MAGIC.len() && magic == KTX2_MAGIC {
         let mut reader = File::open(path)?;
-        let layout = ktx::read_layout(&mut reader)?;
+        let layout = ktx::read_layout(&mut reader, max_dim)?;
         Ok((ktx::FORMAT, layout, Source::Ktx(path.to_owned())))
     } else {
-        let layout = read_image_layout(path)?;
+        let layout = read_image_layout(path, max_dim)?;
         Ok((
             vk::Format::R8G8B8A8_SRGB,
             layout,
@@ -738,7 +835,7 @@ fn prepare_file_load(path: &Path) -> Result<(vk::Format, Layout, Source), Textur
     }
 }
 
-fn read_image_layout(path: &Path) -> Result<Layout, TextureError> {
+fn read_image_layout(path: &Path, max_dim: u32) -> Result<Layout, TextureError> {
     let reader = ::image::ImageReader::open(path)?
         .with_guessed_format()
         .map_err(|e| TextureError::Image(e.to_string()))?;
@@ -748,6 +845,11 @@ fn read_image_layout(path: &Path) -> Result<Layout, TextureError> {
     if width == 0 || height == 0 {
         return Err(TextureError::Image("image has zero dimensions".into()));
     }
+    if width > max_dim || height > max_dim {
+        return Err(TextureError::Unsupported(format!(
+            "{width}x{height} exceeds max 2D image dimension ({max_dim})"
+        )));
+    }
     let mip_count = 32 - width.max(height).leading_zeros();
     let mut levels = Vec::with_capacity(mip_count as usize);
     let mut staging_offset = 0u64;
@@ -756,7 +858,13 @@ fn read_image_layout(path: &Path) -> Result<Layout, TextureError> {
             width: (width >> i).max(1),
             height: (height >> i).max(1),
         };
-        let len = extent.width as u64 * extent.height as u64 * 4;
+        let len = (extent.width as u64)
+            .checked_mul(extent.height as u64)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| TextureError::Corrupt("image mip byte size overflow".into()))?;
+        let next_offset = staging_offset
+            .checked_add(len)
+            .ok_or_else(|| TextureError::Corrupt("image staging buffer size overflow".into()))?;
         levels.push(Level {
             extent,
             file_offset: 0,
@@ -764,7 +872,7 @@ fn read_image_layout(path: &Path) -> Result<Layout, TextureError> {
             staging_offset,
             len,
         });
-        staging_offset += len;
+        staging_offset = next_offset;
     }
     Ok(Layout {
         extent: vk::Extent2D { width, height },
@@ -870,7 +978,7 @@ mod tests {
         });
         img.save(&path).unwrap();
 
-        let (format, layout, _) = prepare_file_load(&path).unwrap();
+        let (format, layout, _) = prepare_file_load(&path, 16384).unwrap();
         assert_eq!(format, vk::Format::R8G8B8A8_SRGB);
         assert_eq!((layout.extent.width, layout.extent.height), (20, 12));
         // 20x12 -> 10x6 -> 5x3 -> 2x1 -> 1x1 (5 mip levels)

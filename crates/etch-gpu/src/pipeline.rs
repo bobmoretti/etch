@@ -80,6 +80,7 @@ pub struct PipelineDesc {
 /// Handle returned by `VulkanCore::create_pipeline`.
 /// `P` is the push-constant type required by `Pass::bind` and `Pass::push`.
 pub struct PipelineHandle<P> {
+    pub(super) core_id: u64,
     pub(super) index: u32,
     pub(super) constants: PhantomData<fn(&P)>,
 }
@@ -116,13 +117,17 @@ impl Pipeline {
         if push_size > 0 {
             layout_ci = layout_ci.push_constant_ranges(&push_ranges);
         }
+        // SAFETY: `set_layouts` and `push_ranges` stay alive across the call, `push_size` was
+        // validated in `Pipelines::create`, and `bindless.layout` belongs to `device`.
         let layout = unsafe { device.raw.create_pipeline_layout(&layout_ci, None) }
             .unwrap_or_else(|err| panic!("Failed to create {name} pipeline layout: {err}"));
-        device.set_name(layout, &format!("{name} pipeline layout"));
+        // SAFETY: `layout` was just created on `device`.
+        unsafe { device.set_name(layout, &format!("{name} pipeline layout")) };
 
         let code = ash::util::read_spv(&mut Cursor::new(desc.spirv))
             .unwrap_or_else(|err| panic!("Invalid {name} shader: {err}"));
         let module_ci = vk::ShaderModuleCreateInfo::default().code(&code);
+        // SAFETY: `code` is valid aligned SPIR-V words decoded by `read_spv`.
         let module = unsafe { device.raw.create_shader_module(&module_ci, None) }
             .unwrap_or_else(|err| panic!("Failed to create {name} shader module: {err}"));
 
@@ -169,13 +174,17 @@ impl Pipeline {
             .dynamic_state(&dynamic)
             .layout(layout)
             .push_next(&mut rendering);
+        // SAFETY: All referenced stage/state/rendering structs live across the call, `layout`
+        // and `module` belong to `device`, and dynamic rendering is enabled on `device`.
         let pipeline = unsafe {
             device
                 .raw
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_ci], None)
         }
         .unwrap_or_else(|(_, err)| panic!("Failed to create {name} pipeline: {err}"))[0];
-        device.set_name(pipeline, &format!("{name} pipeline"));
+        // SAFETY: `pipeline` was just created on `device`.
+        unsafe { device.set_name(pipeline, &format!("{name} pipeline")) };
+        // SAFETY: `module` is no longer needed after graphics pipeline creation completes.
         unsafe { device.raw.destroy_shader_module(module, None) };
 
         Self {
@@ -195,6 +204,8 @@ impl Pipeline {
         constants: &[u8],
     ) {
         let dev = &device.raw;
+        // SAFETY: `cmd` is a recording command buffer from `device`, and `self.pipeline`,
+        // `self.layout`, and `bindless.set` are live handles created on `device`.
         unsafe {
             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
             dev.cmd_bind_descriptor_sets(
@@ -212,8 +223,15 @@ impl Pipeline {
     /// Updates push constants for subsequent draw calls.
     /// `constants` must contain exactly `push_size` bytes.
     pub fn push(&self, device: &Device, cmd: vk::CommandBuffer, constants: &[u8]) {
-        debug_assert_eq!(constants.len(), self.push_size as usize);
+        assert_eq!(
+            constants.len(),
+            self.push_size as usize,
+            "Push constant size mismatch."
+        );
         if self.push_size > 0 {
+            // SAFETY: `cmd` is recording on `device`, `self.layout` was created with a push
+            // constant range of `self.push_size` bytes across `STAGES`, and `constants.len()`
+            // equals `self.push_size` (a multiple of 4).
             unsafe {
                 device
                     .raw
@@ -223,11 +241,11 @@ impl Pipeline {
     }
 
     /// # Safety
-    /// The GPU must no longer be using the pipeline.
-    pub unsafe fn destroy(&mut self, device: &Device) {
-        unsafe {
-            device.raw.destroy_pipeline(self.pipeline, None);
-            device.raw.destroy_pipeline_layout(self.layout, None);
-        }
+    /// The GPU must no longer be using the pipeline, and `device` must own it.
+    pub unsafe fn destroy(self, device: &Device) {
+        // SAFETY: Caller guarantees the GPU is no longer using this pipeline and `device` owns it.
+        unsafe { device.raw.destroy_pipeline(self.pipeline, None) };
+        // SAFETY: Same as above.
+        unsafe { device.raw.destroy_pipeline_layout(self.layout, None) };
     }
 }

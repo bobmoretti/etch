@@ -17,13 +17,14 @@ pub struct GuiFrame {
     pub pixels_per_point: f32,
 }
 
-/// `EguiVertex` in `shaders/egui.slang`.
+/// `EguiVertex` in `shaders/egui.slang` (padded to 24 bytes for std430 `float2` stride).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct EguiVertex {
     pos: [f32; 2],
     uv: [f32; 2],
     color: u32,
+    _pad: u32,
 }
 
 /// `EguiDraw` in `shaders/egui.slang`.
@@ -100,6 +101,15 @@ impl GuiRenderer {
             if mesh.vertices.is_empty() || mesh.indices.is_empty() {
                 continue;
             }
+            let max_index = mesh.indices.iter().copied().max().unwrap_or(0) as usize;
+            debug_assert!(
+                max_index < mesh.vertices.len(),
+                "egui mesh index {max_index} out of bounds for {} vertices",
+                mesh.vertices.len()
+            );
+            if max_index >= mesh.vertices.len() {
+                continue;
+            }
             let Some(scissor) = clip_rect_to_scissor(clipped.clip_rect, ppp, extent) else {
                 continue;
             };
@@ -118,6 +128,7 @@ impl GuiRenderer {
                     pos: [v.pos.x, v.pos.y],
                     uv: [v.uv.x, v.uv.y],
                     color: u32::from_le_bytes(v.color.to_array()),
+                    _pad: 0,
                 }));
 
             let Some(vertices) = pass.write_transient(&self.vertex_scratch) else {
@@ -222,6 +233,9 @@ fn patch_rgba_subrect(
 ) {
     let copy_w = src_w.min(dst_w.saturating_sub(x0)) as usize;
     let copy_h = src_h.min(dst_h.saturating_sub(y0)) as usize;
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
     let dst_stride = dst_w as usize * 4;
     let src_stride = src_w as usize * 4;
     let row_bytes = copy_w * 4;
@@ -266,7 +280,7 @@ mod tests {
 
     #[test]
     fn vertex_and_push_constant_sizes_match_slang_layout() {
-        assert_eq!(std::mem::size_of::<EguiVertex>(), 20);
+        assert_eq!(std::mem::size_of::<EguiVertex>(), 24);
         assert_eq!(std::mem::size_of::<PushConstants>(), 48);
     }
 

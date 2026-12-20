@@ -30,7 +30,7 @@ pub struct Level {
 /// Reads the header and level index from the start of a KTX2 file.
 /// Calculates the offset of each mip level into the staging buffer, and the total
 /// number of bytes required for the staging buffer.
-pub fn read_layout(r: &mut impl Read) -> Result<Layout, TextureError> {
+pub fn read_layout(r: &mut impl Read, max_dim: u32) -> Result<Layout, TextureError> {
     let mut bytes = [0u8; Header::LENGTH];
     r.read_exact(&mut bytes)?;
     let header = Header::from_bytes(&bytes).map_err(TextureError::Parse)?;
@@ -47,8 +47,14 @@ pub fn read_layout(r: &mut impl Read) -> Result<Layout, TextureError> {
             header.supercompression_scheme
         )));
     }
-    if header.pixel_height == 0 || header.pixel_depth != 0 {
+    if header.pixel_width == 0 || header.pixel_height == 0 || header.pixel_depth != 0 {
         return Err(TextureError::Unsupported("not a 2D texture".into()));
+    }
+    if header.pixel_width > max_dim || header.pixel_height > max_dim {
+        return Err(TextureError::Unsupported(format!(
+            "{}x{} exceeds max 2D image dimension ({max_dim})",
+            header.pixel_width, header.pixel_height
+        )));
     }
     if header.layer_count > 1 || header.face_count != 1 {
         return Err(TextureError::Unsupported("array or cubemap texture".into()));
@@ -66,7 +72,7 @@ pub fn read_layout(r: &mut impl Read) -> Result<Layout, TextureError> {
     }
 
     let mut levels = Vec::with_capacity(header.level_count as usize);
-    let mut staging_offset = 0;
+    let mut staging_offset: u64 = 0;
     for i in 0..header.level_count {
         let mut bytes = [0u8; LevelIndex::LENGTH];
         r.read_exact(&mut bytes)?;
@@ -75,15 +81,19 @@ pub fn read_layout(r: &mut impl Read) -> Result<Layout, TextureError> {
             width: (extent.width >> i).max(1),
             height: (extent.height >> i).max(1),
         };
-        let len = level_extent.width.div_ceil(4) as u64
-            * level_extent.height.div_ceil(4) as u64
-            * BLOCK_BYTES;
+        let len = (level_extent.width.div_ceil(4) as u64)
+            .checked_mul(level_extent.height.div_ceil(4) as u64)
+            .and_then(|blocks| blocks.checked_mul(BLOCK_BYTES))
+            .ok_or_else(|| TextureError::Corrupt("mip level byte size overflow".into()))?;
         if index.uncompressed_byte_length != len {
             return Err(TextureError::Corrupt(format!(
                 "level {i} is {} bytes, expected {len}",
                 index.uncompressed_byte_length
             )));
         }
+        let next_offset = staging_offset
+            .checked_add(len)
+            .ok_or_else(|| TextureError::Corrupt("staging buffer size overflow".into()))?;
         levels.push(Level {
             extent: level_extent,
             file_offset: index.byte_offset,
@@ -91,7 +101,7 @@ pub fn read_layout(r: &mut impl Read) -> Result<Layout, TextureError> {
             staging_offset,
             len,
         });
-        staging_offset += len;
+        staging_offset = next_offset;
     }
 
     Ok(Layout {
@@ -207,7 +217,7 @@ mod tests {
     }
 
     fn inflate(file: &[u8]) -> Result<(Layout, Vec<u8>), TextureError> {
-        let layout = read_layout(&mut &file[..])?;
+        let layout = read_layout(&mut &file[..], 16384)?;
         let mut dst = vec![0u8; layout.staging_size as usize];
         let mut decompressor = zstd::bulk::Decompressor::new().unwrap();
         inflate_into(&mut decompressor, file, &layout, &mut dst)?;
@@ -272,5 +282,22 @@ mod tests {
             Err(TextureError::Corrupt(_))
         ));
         assert!(matches!(inflate(&file[..40]), Err(TextureError::Io(_))));
+    }
+
+    #[test]
+    fn rejects_zero_width_and_oversized_dimensions() {
+        let mut zero_w = synthetic_ktx2(8, 8);
+        // Header::pixel_width sits at bytes 20..24.
+        zero_w[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            read_layout(&mut &zero_w[..], 16384),
+            Err(TextureError::Parse(_) | TextureError::Unsupported(_))
+        ));
+
+        let file = synthetic_ktx2(64, 64);
+        assert!(matches!(
+            read_layout(&mut &file[..], 32),
+            Err(TextureError::Unsupported(_))
+        ));
     }
 }

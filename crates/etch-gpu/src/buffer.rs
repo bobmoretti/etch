@@ -28,7 +28,7 @@ impl<T> GpuSlice<T> {
     fn new(address: vk::DeviceAddress, len: usize) -> Self {
         Self {
             address,
-            len: len as u32,
+            len: u32::try_from(len).expect("GpuSlice length exceeds u32::MAX."),
             padding: 0,
             element: PhantomData,
         }
@@ -55,14 +55,16 @@ impl<T> Clone for GpuSlice<T> {
 
 impl<T> Copy for GpuSlice<T> {}
 
-// Explicit padding leaves no uninitialized bytes. All bit patterns are valid;
-// `T` is a marker and contributes no bytes.
+// SAFETY: `#[repr(C)]` with explicit `padding: u32` leaves no uninitialized bytes.
+// All bit patterns are valid for `u64`/`u32`; `PhantomData<fn() -> T>` is a ZST.
 unsafe impl<T: 'static> Zeroable for GpuSlice<T> {}
+// SAFETY: Same as `Zeroable` above; `GpuSlice<T>` is `Copy` and `T: 'static`.
 unsafe impl<T: 'static> Pod for GpuSlice<T> {}
 
 /// Handle returned by `VulkanCore::create_buffer`. Resolves to `None` after unload,
 /// even if its slot is reused.
 pub struct BufferHandle<T> {
+    core_id: u64,
     index: u32,
     generation: u32,
     element: PhantomData<fn() -> T>,
@@ -76,8 +78,14 @@ impl<T> Clone for BufferHandle<T> {
 
 impl<T> Copy for BufferHandle<T> {}
 
-/// Supported index element types.
-pub trait Index: Pod {
+mod private {
+    pub trait Sealed {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+}
+
+/// Supported index element types (sealed to `u16` and `u32`).
+pub trait Index: private::Sealed + Pod {
     const TYPE: vk::IndexType;
 }
 
@@ -109,9 +117,12 @@ impl MappedBuffer {
             .size(size.max(1))
             .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: `device` is a valid logical device and `size.max(1) >= 1`.
         let buffer = unsafe { device.raw.create_buffer(&buffer_ci, None) }
             .unwrap_or_else(|err| panic!("Failed to create buffer {name}: {err}"));
-        let requirements = unsafe { device.raw.get_buffer_memory_requirements(buffer) };
+        // SAFETY: `buffer` was just created on `device`.
+        let mut requirements = unsafe { device.raw.get_buffer_memory_requirements(buffer) };
+        requirements.alignment = requirements.alignment.max(ALIGNMENT);
         let allocation = allocator
             .allocate(&AllocationCreateDesc {
                 name,
@@ -128,14 +139,17 @@ impl MappedBuffer {
                 .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL),
             "Out of mappable video memory for buffer {name}."
         );
+        // SAFETY: `buffer` is unbound and `allocation` satisfies `requirements` on `device`.
         unsafe {
             device
                 .raw
                 .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())
         }
         .unwrap_or_else(|err| panic!("Failed to bind buffer {name}: {err}"));
-        device.set_name(buffer, name);
+        // SAFETY: `buffer` was just created on `device` and is not accessed concurrently.
+        unsafe { device.set_name(buffer, name) };
         let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        // SAFETY: `buffer` was created with `SHADER_DEVICE_ADDRESS` and is bound to memory.
         let address = unsafe { device.raw.get_buffer_device_address(&address_info) };
         Self {
             buffer,
@@ -147,24 +161,39 @@ impl MappedBuffer {
 
     // Copy without reading the mapped memory; CPU reads can be slow.
     fn write(&mut self, offset: u64, bytes: &[u8]) {
-        assert!(offset + bytes.len() as u64 <= self.size);
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .expect("Buffer write offset overflow.");
+        assert!(end <= self.size, "Buffer write out of bounds.");
+        if bytes.is_empty() {
+            return;
+        }
+        let offset_usize = usize::try_from(offset).expect("Buffer offset exceeds usize.");
         let base = self
             .allocation
             .mapped_ptr()
             .expect("Buffer memory is mapped.")
             .cast::<u8>();
+        // SAFETY: `base` points to `self.size` bytes of mapped host-visible memory exclusively
+        // accessed via `&mut self`, `offset + bytes.len() <= self.size`, and `bytes` is a
+        // non-overlapping Rust slice in host RAM.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
-                base.as_ptr().add(offset as usize),
+                base.as_ptr().add(offset_usize),
                 bytes.len(),
             )
         };
     }
 
+    fn flush(&self, device: &Device) {
+        device.flush_if_non_coherent(&self.allocation);
+    }
+
     /// # Safety
-    /// The GPU must no longer be using the buffer.
+    /// The GPU must no longer be using the buffer, and `device`/`allocator` must own it.
     unsafe fn destroy(self, device: &Device, allocator: &mut Allocator) {
+        // SAFETY: Caller guarantees GPU is no longer using `self.buffer` and `device` owns it.
         unsafe { device.raw.destroy_buffer(self.buffer, None) };
         allocator
             .free(self.allocation)
@@ -174,6 +203,7 @@ impl MappedBuffer {
 
 /// Persistent buffers retained until explicitly unloaded.
 pub(super) struct Buffers {
+    core_id: u64,
     slots: Vec<Slot>,
     free_slots: Vec<u32>,
     /// Unloaded buffers paired with the last render submission that could use them.
@@ -186,8 +216,9 @@ struct Slot {
 }
 
 impl Buffers {
-    pub fn new() -> Self {
+    pub fn new(core_id: u64) -> Self {
         Self {
+            core_id,
             slots: Vec::new(),
             free_slots: Vec::new(),
             retired: Vec::new(),
@@ -201,10 +232,12 @@ impl Buffers {
         data: &[T],
         name: &str,
     ) -> BufferHandle<T> {
+        let count = u32::try_from(data.len()).expect("Buffer element count exceeds u32::MAX.");
         let bytes: &[u8] = bytemuck::cast_slice(data);
         let usage = vk::BufferUsageFlags::INDEX_BUFFER;
         let mut mapped = MappedBuffer::new(device, allocator, bytes.len() as u64, usage, name);
         mapped.write(0, bytes);
+        mapped.flush(device);
 
         let index = self.free_slots.pop().unwrap_or_else(|| {
             self.slots.push(Slot {
@@ -214,8 +247,9 @@ impl Buffers {
             self.slots.len() as u32 - 1
         });
         let slot = &mut self.slots[index as usize];
-        slot.buffer = Some((mapped, data.len() as u32));
+        slot.buffer = Some((mapped, count));
         BufferHandle {
+            core_id: self.core_id,
             index,
             generation: slot.generation,
             element: PhantomData,
@@ -233,6 +267,10 @@ impl Buffers {
     }
 
     fn resolve<T>(&self, handle: BufferHandle<T>) -> Option<(&MappedBuffer, u32)> {
+        assert_eq!(
+            handle.core_id, self.core_id,
+            "BufferHandle belongs to a different VulkanCore."
+        );
         let slot = self.slots.get(handle.index as usize)?;
         match &slot.buffer {
             Some((mapped, len)) if slot.generation == handle.generation => Some((mapped, *len)),
@@ -260,6 +298,8 @@ impl Buffers {
             let (_, free_after) = &self.retired[i];
             if *free_after <= completed_through {
                 let (mapped, _) = self.retired.swap_remove(i);
+                // SAFETY: `free_after <= completed_through` means every render submission that
+                // could reference this buffer has finished on the GPU.
                 unsafe { mapped.destroy(device, allocator) };
             } else {
                 i += 1;
@@ -268,7 +308,7 @@ impl Buffers {
     }
 
     /// # Safety
-    /// The GPU must be idle.
+    /// The GPU must be idle, and `device`/`allocator` must own these buffers.
     pub unsafe fn destroy(&mut self, device: &Device, allocator: &mut Allocator) {
         let live = self
             .slots
@@ -276,6 +316,7 @@ impl Buffers {
             .filter_map(|slot| slot.buffer.map(|(mapped, _)| mapped));
         let retired = self.retired.drain(..).map(|(mapped, _)| mapped);
         for mapped in live.chain(retired) {
+            // SAFETY: Caller guarantees the GPU is idle and `device`/`allocator` own these buffers.
             unsafe { mapped.destroy(device, allocator) };
         }
         self.free_slots.clear();
@@ -316,11 +357,25 @@ impl MappedArena {
         self.used = 0;
     }
 
+    /// Flushes host writes to the arena if its backing memory is not `HOST_COHERENT`.
+    pub fn flush(&self, device: &Device) {
+        if self.used > 0 {
+            self.mapped.flush(device);
+        }
+    }
+
     /// Copies `data` into an aligned range in mapped GPU memory, if capacity permits.
     pub fn write<T: Pod>(&mut self, data: &[T]) -> Option<GpuSlice<T>> {
         let bytes: &[u8] = bytemuck::cast_slice(data);
-        let offset = self.used.next_multiple_of(ALIGNMENT);
-        self.used = offset + bytes.len() as u64;
+        let Some(offset) = self.used.checked_next_multiple_of(ALIGNMENT) else {
+            self.used = u64::MAX;
+            return None;
+        };
+        let Some(end) = offset.checked_add(bytes.len() as u64) else {
+            self.used = u64::MAX;
+            return None;
+        };
+        self.used = end;
         if self.used > self.capacity() {
             return None;
         }
@@ -329,8 +384,9 @@ impl MappedArena {
     }
 
     /// # Safety
-    /// The GPU must no longer be using the arena.
+    /// The GPU must no longer be using the arena, and `device`/`allocator` must own it.
     pub unsafe fn destroy(self, device: &Device, allocator: &mut Allocator) {
+        // SAFETY: Caller guarantees the GPU is no longer using this arena.
         unsafe { self.mapped.destroy(device, allocator) };
     }
 }

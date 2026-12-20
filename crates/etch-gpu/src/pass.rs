@@ -48,6 +48,19 @@ impl Pass<'_> {
         };
     }
 
+    /// Sets the dynamic scissor rectangle for subsequent draws in this pass.
+    pub fn set_scissor(&mut self, rect: vk::Rect2D) {
+        unsafe { self.device.raw.cmd_set_scissor(self.cmd, 0, &[rect]) };
+    }
+
+    /// Resets the dynamic scissor rectangle to cover the full swapchain image.
+    pub fn reset_scissor(&mut self) {
+        self.set_scissor(vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: self.extent,
+        });
+    }
+
     /// The vertex shader receives values from `indices` as its vertex index.
     /// Skips the draw if the index buffer has been unloaded.
     pub fn draw_indexed<I: Index>(&mut self, indices: BufferHandle<I>, instances: u32) {

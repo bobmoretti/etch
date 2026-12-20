@@ -38,8 +38,10 @@ impl Texture {
 pub enum PixelFormat {
     /// One byte per pixel, sampled as 0 to 1 in the red channel.
     R8,
-    /// Four bytes per pixel in R, G, B, A order with sRGB-encoded color.
+    /// Four bytes per pixel in R, G, B, A order with sRGB-encoded color (hardware sRGB decode).
     Rgba8Srgb,
+    /// Four bytes per pixel in R, G, B, A order sampled verbatim without hardware sRGB decode.
+    Rgba8Unorm,
 }
 
 impl PixelFormat {
@@ -47,13 +49,14 @@ impl PixelFormat {
         match self {
             PixelFormat::R8 => vk::Format::R8_UNORM,
             PixelFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+            PixelFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
         }
     }
 
     fn bytes_per_pixel(self) -> u64 {
         match self {
             PixelFormat::R8 => 1,
-            PixelFormat::Rgba8Srgb => 4,
+            PixelFormat::Rgba8Srgb | PixelFormat::Rgba8Unorm => 4,
         }
     }
 }

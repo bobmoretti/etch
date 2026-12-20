@@ -5,6 +5,9 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
-egui = "0.36"
-egui-ash-renderer = "0.13"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+egui = "0.38"
 etch-gpu = { version = "0.1.0", path = "../etch-gpu" }
+
+[build-dependencies]
+etch-gpu-build = { version = "0.1.0", path = "../etch-gpu-build" }

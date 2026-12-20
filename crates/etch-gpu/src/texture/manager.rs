@@ -224,6 +224,79 @@ impl Textures {
         handle
     }
 
+    /// Uploads `pixels` immediately and waits on the upload timeline semaphore so the texture
+    /// is ready before the next draw call, without stalling in-flight render submissions.
+    pub fn create_immediate(
+        &mut self,
+        device: &Device,
+        allocator: &mut Allocator,
+        desc: &TextureDesc,
+        pixels: &[u8],
+    ) -> TextureHandle {
+        assert!(
+            desc.width > 0 && desc.height > 0,
+            "Texture {} has no pixels.",
+            desc.name
+        );
+        let len = desc.width as u64 * desc.height as u64 * desc.format.bytes_per_pixel();
+        assert_eq!(
+            pixels.len() as u64,
+            len,
+            "Texture {} pixel buffer size mismatch.",
+            desc.name
+        );
+        let started = Instant::now();
+        let handle = self.alloc_slot(desc.name, State::Loading { started });
+        let extent = vk::Extent2D {
+            width: desc.width,
+            height: desc.height,
+        };
+        let layout = Layout {
+            extent,
+            levels: vec![Level {
+                extent,
+                file_offset: 0,
+                file_len: 0,
+                staging_offset: 0,
+                len,
+            }],
+            staging_size: len,
+        };
+        let mut staging = Staging::new(device, allocator, len, &format!("{} staging", desc.name));
+        let dst = staging
+            .allocation
+            .mapped_slice_mut()
+            .expect("Staging buffer memory is mapped.");
+        dst[..pixels.len()].copy_from_slice(pixels);
+
+        let job = Job {
+            handle,
+            format: desc.format.vk(),
+            layout,
+            staging,
+            source: Source::Fill(Box::new(|_| {})),
+        };
+        self.submit_upload(device, allocator, job);
+
+        let signal = self.last_signal;
+        let semaphores = [self.timeline];
+        let values = [signal];
+        let wait_info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        unsafe { device.raw.wait_semaphores(&wait_info, u64::MAX) }
+            .expect("Failed to wait for immediate texture upload.");
+
+        let (finished, pending) = std::mem::take(&mut self.uploads)
+            .into_iter()
+            .partition(|upload| upload.signal <= signal);
+        self.uploads = pending;
+        for upload in finished {
+            self.finish_upload(device, allocator, upload);
+        }
+        handle
+    }
+
     pub fn get(&self, handle: TextureHandle) -> Option<&Texture> {
         match &self.slots.get(handle.index as usize)? {
             Slot {

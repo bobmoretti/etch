@@ -86,8 +86,8 @@ const MENU_BAR_COLLECTOR_KEY: &str = "etch_menu_bar_collector";
 /// once any top-level menu is open, moving the pointer over sibling menus switches immediately.
 pub fn bar(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     let ctx = ui.ctx().clone();
-    let state_id = Id::new(MENU_BAR_STATE_KEY);
-    let collector_id = Id::new(MENU_BAR_COLLECTOR_KEY);
+    let state_id = Id::NULL.with(MENU_BAR_STATE_KEY);
+    let collector_id = Id::NULL.with(MENU_BAR_COLLECTOR_KEY);
 
     // Pre-switch before drawing any menu button so left-to-right and right-to-left transitions
     // happen in 0 frames with no double-drawn dropdown.
@@ -157,7 +157,7 @@ pub fn bar_menu(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) ->
         });
 
     let now_open = egui::Popup::is_id_open(&ctx, popup_id);
-    let collector_id = Id::new(MENU_BAR_COLLECTOR_KEY);
+    let collector_id = Id::NULL.with(MENU_BAR_COLLECTOR_KEY);
     ctx.data_mut(|d| {
         let entry = d.get_temp_mut_or_default::<MenuBarState>(collector_id);
         entry.items.push((popup_id, response.rect));

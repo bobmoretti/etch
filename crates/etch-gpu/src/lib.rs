@@ -285,6 +285,18 @@ impl VulkanCore {
             .create(&self.device, &mut self.allocator, desc, Box::new(fill))
     }
 
+    /// Creates a texture synchronously from `pixels` so it is ready to sample on the current
+    /// frame (useful for UI font atlases and small dynamic textures).
+    pub fn create_texture_immediate(&mut self, desc: &TextureDesc, pixels: &[u8]) -> TextureHandle {
+        let handle =
+            self.textures
+                .create_immediate(&self.device, &mut self.allocator, desc, pixels);
+        for (slot, view) in self.textures.take_ready() {
+            unsafe { self.bindless.write_texture(&self.device, slot, view) };
+        }
+        handle
+    }
+
     /// Returns the texture if loading has completed.
     pub fn texture(&self, handle: TextureHandle) -> Option<&Texture> {
         self.textures.get(handle)

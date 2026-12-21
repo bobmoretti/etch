@@ -1,9 +1,15 @@
-//! Traditional desktop-style full-row menu styling and item widgets for top menu bars,
-//! submenus, and context menus.
+//! Traditional desktop-style full-row menu styling, `&`-prefixed mnemonics, `Alt` accelerators,
+//! and keyboard navigation for top menu bars, submenus, and context menus.
 
+mod mnemonic;
+
+use egui::containers::menu::{MenuConfig, MenuState, SubMenu, SubMenuButton};
 use egui::{
-    Color32, CornerRadius, FontId, Id, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, WidgetText,
+    Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, Response, Sense, Stroke,
+    TextStyle, Ui, UiKind, UiStackInfo, Vec2, WidgetText,
 };
+
+use self::mnemonic::ParsedLabel;
 
 const MENU_HOVER_BG: Color32 = Color32::from_rgba_unmultiplied_const(62, 104, 158, 145);
 const MENU_ACTIVE_BG: Color32 = Color32::from_rgba_unmultiplied_const(78, 130, 196, 185);
@@ -18,6 +24,7 @@ const PAD_X: f32 = 10.0;
 const PAD_Y: f32 = 4.0;
 const GUTTER_W: f32 = 16.0;
 const SHORTCUT_GAP: f32 = 24.0;
+const SUBMENU_ARROW_W: f32 = 12.0;
 
 #[derive(Clone, Copy)]
 enum Leading {
@@ -26,6 +33,13 @@ enum Leading {
     Indent,
     Check(bool),
     Radio(bool),
+}
+
+#[derive(Clone, Copy)]
+enum Trailing<'a> {
+    None,
+    Shortcut(&'a str),
+    SubmenuArrow,
 }
 
 /// Applies flat, borderless traditional-menu visuals to `ui` inside vertical dropdown and
@@ -81,42 +95,118 @@ fn apply_menu_visuals(ui: &mut Ui) {
 
 const MENU_BAR_STATE_KEY: &str = "etch_menu_bar_state";
 const MENU_BAR_COLLECTOR_KEY: &str = "etch_menu_bar_collector";
+const MENU_BAR_FRAME_KEY: &str = "etch_menu_bar_frame";
 
-/// Renders the top menu bar with traditional desktop hover-to-switch behavior:
-/// once any top-level menu is open, moving the pointer over sibling menus switches immediately.
+#[derive(Clone, Copy)]
+struct MenuBarItem {
+    id: Id,
+    rect: Rect,
+    mnemonic: Option<Key>,
+}
+
+#[derive(Clone, Default)]
+struct MenuBarState {
+    open_id: Option<Id>,
+    items: Vec<MenuBarItem>,
+    focused_is_submenu: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MenuBarFrame {
+    /// True while `Alt` is held or any menu-bar menu is open (underlines mnemonic letters).
+    show_underlines: bool,
+    /// True when a top-level menu was just opened/switched by keyboard this frame, so the newly
+    /// opened dropdown won't immediately consume the same key as an in-menu mnemonic.
+    opened_this_frame: bool,
+}
+
+/// Renders the top menu bar with traditional desktop hover-to-switch behavior, `&`-prefixed
+/// `Alt+<key>` mnemonics, and `Left`/`Right` keyboard menu switching.
 pub fn bar(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     let ctx = ui.ctx().clone();
     let state_id = Id::NULL.with(MENU_BAR_STATE_KEY);
     let collector_id = Id::NULL.with(MENU_BAR_COLLECTOR_KEY);
+    let frame_id = Id::NULL.with(MENU_BAR_FRAME_KEY);
 
-    // Pre-switch before drawing any menu button so left-to-right and right-to-left transitions
-    // happen in 0 frames with no double-drawn dropdown.
     let mut state = ctx
         .data(|d| d.get_temp::<MenuBarState>(state_id))
         .unwrap_or_default();
-    if let Some(open_id) = state.open_id {
-        if egui::Popup::is_id_open(&ctx, open_id) {
-            if !ctx.egui_is_using_pointer()
-                && let Some(ptr) = ctx.pointer_hover_pos()
-                && let Some(&(hovered_id, _)) = state.items.iter().find(|(_, r)| r.contains(ptr))
-                && hovered_id != open_id
-            {
-                egui::Popup::close_id(&ctx, open_id);
-                egui::Popup::open_id(&ctx, hovered_id);
-                state.open_id = Some(hovered_id);
-                ctx.request_repaint();
-            }
-        } else {
-            state.open_id = None;
+
+    if let Some(open_id) = state.open_id
+        && !egui::Popup::is_id_open(&ctx, open_id)
+    {
+        state.open_id = None;
+    }
+
+    let mut opened_this_frame = false;
+
+    // 1. Alt+<letter> opens the matching top-level menu (`consume_key(Modifiers::ALT, ..)` requires
+    //    exact Alt with no Ctrl/Command, so AltGr is never hijacked).
+    let alt_only = ctx.input(|i| i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command);
+    for item in &state.items {
+        let Some(key) = item.mnemonic else {
+            continue;
+        };
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, key)) {
+            open_bar_menu(&ctx, &mut state.open_id, item.id);
+            opened_this_frame = true;
+            break;
         }
     }
 
+    // 2. Left / Right arrows switch between sibling top-level menus when no nested submenu is open.
+    if !opened_this_frame
+        && let Some(open_id) = state.open_id
+        && is_deepest_menu(&ctx, open_id)
+        && state.items.len() > 1
+        && let Some(cur_idx) = state.items.iter().position(|it| it.id == open_id)
+    {
+        let switch_dir = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            Some(-1isize)
+        } else if !state.focused_is_submenu
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
+        {
+            Some(1isize)
+        } else {
+            None
+        };
+        if let Some(delta) = switch_dir {
+            let len = state.items.len() as isize;
+            let next_idx = (cur_idx as isize + delta).rem_euclid(len) as usize;
+            let next_id = state.items[next_idx].id;
+            open_bar_menu(&ctx, &mut state.open_id, next_id);
+            opened_this_frame = true;
+        }
+    }
+
+    // 3. Hovering a sibling top-level menu while one is already open switches immediately (0-frame lag).
+    if !opened_this_frame
+        && let Some(open_id) = state.open_id
+        && egui::Popup::is_id_open(&ctx, open_id)
+        && !ctx.egui_is_using_pointer()
+        && let Some(ptr) = ctx.pointer_hover_pos()
+        && let Some(hovered) = state.items.iter().find(|it| it.rect.contains(ptr))
+        && hovered.id != open_id
+    {
+        egui::Popup::close_id(&ctx, open_id);
+        egui::Popup::open_id(&ctx, hovered.id);
+        state.open_id = Some(hovered.id);
+        ctx.request_repaint();
+    }
+
+    let frame = MenuBarFrame {
+        show_underlines: alt_only || state.open_id.is_some(),
+        opened_this_frame,
+    };
+
     ctx.data_mut(|d| {
+        d.insert_temp(frame_id, frame);
         d.insert_temp(
             collector_id,
             MenuBarState {
                 open_id: None,
                 items: Vec::with_capacity(8),
+                focused_is_submenu: false,
             },
         );
     });
@@ -131,26 +221,70 @@ pub fn bar(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     }
 }
 
-#[derive(Clone, Default)]
-struct MenuBarState {
-    open_id: Option<Id>,
-    items: Vec<(Id, Rect)>,
+fn open_bar_menu(ctx: &egui::Context, current_open: &mut Option<Id>, target_id: Id) {
+    if let Some(prev) = *current_open
+        && prev != target_id
+    {
+        egui::Popup::close_id(ctx, prev);
+    }
+    // Surrender focus from any unrelated text input so arrow/mnemonic keys belong to the menu.
+    ctx.memory_mut(|mem| {
+        if let Some(focused) = mem.focused() {
+            mem.surrender_focus(focused);
+        }
+    });
+    egui::Popup::open_id(ctx, target_id);
+    *current_open = Some(target_id);
+    ctx.request_repaint();
 }
 
-/// Renders a top-level menu inside [`bar`] that switches on hover while any sibling menu is open.
+fn bar_frame_state(ctx: &egui::Context) -> MenuBarFrame {
+    ctx.data(|d| d.get_temp::<MenuBarFrame>(Id::NULL.with(MENU_BAR_FRAME_KEY)))
+        .unwrap_or_default()
+}
+
+fn is_deepest_menu(ctx: &egui::Context, menu_id: Id) -> bool {
+    MenuState::from_id(ctx, menu_id, |state| state.open_item.is_none())
+}
+
+/// Returns true while any top-level menu in [`bar`] is open. Applications can use this to
+/// suppress canvas or global single-key hotkeys during keyboard menu navigation.
+pub fn is_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<MenuBarState>(Id::NULL.with(MENU_BAR_STATE_KEY)))
+        .and_then(|s| s.open_id)
+        .is_some_and(|id| egui::Popup::is_id_open(ctx, id))
+}
+
+/// Renders a top-level menu inside [`bar`] that switches on hover while any sibling menu is open,
+/// and opens on `Alt+<mnemonic>` when `label` contains a `&`-prefixed mnemonic (e.g. `"&File"`).
 pub fn bar_menu(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) -> Response {
     let ctx = ui.ctx().clone();
-    let popup_id = ui.make_persistent_id(("menu_bar_popup", label));
+    let parsed = ParsedLabel::parse(label);
+    let popup_id = ui.make_persistent_id(("menu_bar_popup", &parsed.display));
     let is_open = egui::Popup::is_id_open(&ctx, popup_id);
+    let frame = bar_frame_state(&ctx);
 
-    let mut btn = egui::Button::new(label);
+    let font = TextStyle::Button.resolve(ui.style());
+    let text_color = if is_open {
+        MENU_TEXT_HOVER
+    } else {
+        ui.visuals().text_color()
+    };
+    let job = parsed.layout_job(font, text_color, frame.show_underlines);
+
+    let mut btn = egui::Button::new(job);
     if is_open {
         btn = btn.fill(MENU_OPEN_BG);
     }
     let response = ui.add(btn);
 
+    let mut config = MenuConfig::find(ui);
+    config.close_behavior = egui::PopupCloseBehavior::CloseOnClickOutside;
+
     egui::Popup::menu(&response)
         .id(popup_id)
+        .close_behavior(config.close_behavior)
+        .info(UiStackInfo::new(UiKind::Menu).with_tag_value(MenuConfig::MENU_CONFIG_TAG, config))
         .show(|ui| {
             apply_menu_style(ui);
             add_contents(ui);
@@ -160,7 +294,11 @@ pub fn bar_menu(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) ->
     let collector_id = Id::NULL.with(MENU_BAR_COLLECTOR_KEY);
     ctx.data_mut(|d| {
         let entry = d.get_temp_mut_or_default::<MenuBarState>(collector_id);
-        entry.items.push((popup_id, response.rect));
+        entry.items.push(MenuBarItem {
+            id: popup_id,
+            rect: response.rect,
+            mnemonic: parsed.key,
+        });
         if now_open {
             entry.open_id = Some(popup_id);
         }
@@ -169,23 +307,50 @@ pub fn bar_menu(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) ->
     response
 }
 
-/// Renders a nested submenu with traditional full-row styling.
+/// Renders a nested submenu with traditional full-row styling and `&`-prefixed mnemonic support.
 pub fn submenu(ui: &mut Ui, label: impl Into<WidgetText>, add_contents: impl FnOnce(&mut Ui)) {
-    ui.menu_button(label, |ui| {
-        apply_menu_style(ui);
-        add_contents(ui);
-    });
+    let widget_text: WidgetText = label.into();
+    submenu_row(ui, widget_text.text(), Leading::None, add_contents);
 }
 
-/// Renders a nested submenu whose label aligns with checkable rows in the same menu.
+/// Renders a nested submenu whose label aligns with checkable rows in the same menu, with
+/// `&`-prefixed mnemonic support.
 pub fn submenu_indented(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) {
-    let prev = ui.style().spacing.button_padding;
-    ui.style_mut().spacing.button_padding = Vec2::new(PAD_X + GUTTER_W, PAD_Y);
-    ui.menu_button(label, |ui| {
+    submenu_row(ui, label, Leading::Indent, add_contents);
+}
+
+fn submenu_row(
+    ui: &mut Ui,
+    label: &str,
+    leading: Leading,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let next_id = ui.next_auto_id();
+    let sub_id = SubMenu::id_from_widget_id(next_id);
+    let is_open = MenuState::from_ui(ui, |state, _| state.open_item == Some(sub_id));
+
+    let response = row_inner(
+        ui,
+        label,
+        Trailing::SubmenuArrow,
+        leading,
+        true,
+        None,
+        is_open,
+    );
+
+    if response.has_focus() {
+        let collector_id = Id::NULL.with(MENU_BAR_COLLECTOR_KEY);
+        ui.ctx().data_mut(|d| {
+            d.get_temp_mut_or_default::<MenuBarState>(collector_id)
+                .focused_is_submenu = true;
+        });
+    }
+
+    SubMenu::default().show(ui, &response, |ui| {
         apply_menu_style(ui);
         add_contents(ui);
     });
-    ui.style_mut().spacing.button_padding = prev;
 }
 
 /// Standard full-row clickable menu item.
@@ -201,6 +366,16 @@ pub fn item_enabled(ui: &mut Ui, enabled: bool, label: &str) -> Response {
 /// Full-row menu item with a right-aligned shortcut, indented to align with checkable items.
 pub fn item_shortcut_indented(ui: &mut Ui, label: &str, shortcut: &str) -> Response {
     row(ui, label, shortcut, Leading::Indent, true, None)
+}
+
+/// Full-row menu item with a right-aligned shortcut and no leading gutter.
+pub fn item_shortcut(ui: &mut Ui, label: &str, shortcut: &str) -> Response {
+    row(ui, label, shortcut, Leading::None, true, None)
+}
+
+/// Full-row menu item that can be disabled, with a right-aligned shortcut and no leading gutter.
+pub fn item_enabled_shortcut(ui: &mut Ui, enabled: bool, label: &str, shortcut: &str) -> Response {
+    row(ui, label, shortcut, Leading::None, enabled, None)
 }
 
 /// Full-row menu item indented to align with checkable items in the same menu.
@@ -263,24 +438,45 @@ fn row(
     enabled: bool,
     custom_fg: Option<Color32>,
 ) -> Response {
+    let trailing = if shortcut.is_empty() {
+        Trailing::None
+    } else {
+        Trailing::Shortcut(shortcut)
+    };
+    row_inner(ui, label, trailing, leading, enabled, custom_fg, false)
+}
+
+fn row_inner(
+    ui: &mut Ui,
+    label: &str,
+    trailing: Trailing<'_>,
+    leading: Leading,
+    enabled: bool,
+    custom_fg: Option<Color32>,
+    is_submenu_open: bool,
+) -> Response {
     let font = FontId::proportional(13.0);
     let shortcut_font = FontId::monospace(11.5);
+    let parsed = ParsedLabel::parse(label);
+    let frame = bar_frame_state(ui.ctx());
+    let show_underlines =
+        frame.show_underlines || ui.ctx().input(|i| i.modifiers.alt && !i.modifiers.ctrl);
 
     let has_gutter = !matches!(leading, Leading::None);
     let gutter = if has_gutter { GUTTER_W } else { 0.0 };
 
     let painter = ui.painter();
-    let label_measure = painter.layout_no_wrap(label.to_owned(), font.clone(), MENU_TEXT);
-    let shortcut_measure = (!shortcut.is_empty())
-        .then(|| painter.layout_no_wrap(shortcut.to_owned(), shortcut_font.clone(), MENU_SHORTCUT));
+    let label_measure = painter.layout_no_wrap(parsed.display.clone(), font.clone(), MENU_TEXT);
+    let trailing_w = match trailing {
+        Trailing::None => 0.0,
+        Trailing::Shortcut(shortcut) => {
+            let sg = painter.layout_no_wrap(shortcut.to_owned(), shortcut_font.clone(), MENU_SHORTCUT);
+            SHORTCUT_GAP + sg.size().x
+        }
+        Trailing::SubmenuArrow => SHORTCUT_GAP + SUBMENU_ARROW_W,
+    };
 
-    let min_w = PAD_X
-        + gutter
-        + label_measure.size().x
-        + shortcut_measure
-            .as_ref()
-            .map_or(0.0, |sg| SHORTCUT_GAP + sg.size().x)
-        + PAD_X;
+    let min_w = PAD_X + gutter + label_measure.size().x + trailing_w + PAD_X;
     let row_h = label_measure.size().y.max(16.0) + PAD_Y * 2.0;
 
     let row_w = if ui.is_sizing_pass() {
@@ -294,15 +490,37 @@ fn row(
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(row_w, row_h), sense);
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(row_w, row_h), sense);
+
+    // Activate enabled rows via their `&`-mnemonic key when this popup is the deepest open menu.
+    if enabled
+        && !ui.is_sizing_pass()
+        && !frame.opened_this_frame
+        && let Some(key) = parsed.key
+        && is_deepest_menu(ui.ctx(), ui.layer_id().id)
+        && ui.memory(|m| m.allows_interaction(ui.layer_id()))
+        && !ui.ctx().text_edit_focused()
+    {
+        let triggered = ui.ctx().input_mut(|i| {
+            i.consume_key(Modifiers::NONE, key) || i.consume_key(Modifiers::ALT, key)
+        });
+        if triggered {
+            response
+                .flags
+                .set(egui::response::Flags::FAKE_PRIMARY_CLICKED, true);
+            ui.ctx().request_repaint();
+        }
+    }
 
     if ui.is_rect_visible(rect) {
-        let hovered = enabled && response.hovered();
+        let hovered = enabled && (response.hovered() || response.has_focus());
         let active = enabled && response.is_pointer_button_down_on();
         let bg = if active {
             MENU_ACTIVE_BG
         } else if hovered {
             MENU_HOVER_BG
+        } else if is_submenu_open {
+            MENU_OPEN_BG
         } else {
             Color32::TRANSPARENT
         };
@@ -314,7 +532,7 @@ fn row(
             MENU_TEXT_DISABLED
         } else if let Some(c) = custom_fg {
             c
-        } else if hovered {
+        } else if hovered || is_submenu_open {
             MENU_TEXT_HOVER
         } else {
             MENU_TEXT
@@ -344,34 +562,49 @@ fn row(
             Leading::None | Leading::Indent | Leading::Check(false) | Leading::Radio(false) => {}
         }
 
-        // Primary label.
-        let label_galley = ui
-            .painter()
-            .layout_no_wrap(label.to_owned(), font, fg);
+        // Primary label with optional mnemonic underline.
+        let label_job = parsed.layout_job(font, fg, show_underlines);
+        let label_galley = ui.painter().layout_job(label_job);
         ui.painter().galley(
             Pos2::new(x_left + gutter, cy - label_galley.size().y * 0.5),
             label_galley,
             fg,
         );
 
-        // Optional right-aligned shortcut.
-        if shortcut_measure.is_some() {
-            let sc_color = if !enabled {
-                MENU_TEXT_DISABLED
-            } else if hovered {
-                Color32::from_rgb(0xd4, 0xe2, 0xf4)
-            } else {
-                MENU_SHORTCUT
-            };
-            let sc_galley = ui
-                .painter()
-                .layout_no_wrap(shortcut.to_owned(), shortcut_font, sc_color);
-            let sx = rect.right() - PAD_X - sc_galley.size().x;
-            ui.painter().galley(
-                Pos2::new(sx, cy - sc_galley.size().y * 0.5),
-                sc_galley,
-                sc_color,
-            );
+        // Optional right-aligned shortcut or submenu chevron.
+        match trailing {
+            Trailing::None => {}
+            Trailing::Shortcut(shortcut) => {
+                let sc_color = if !enabled {
+                    MENU_TEXT_DISABLED
+                } else if hovered {
+                    Color32::from_rgb(0xd4, 0xe2, 0xf4)
+                } else {
+                    MENU_SHORTCUT
+                };
+                let sc_galley = ui
+                    .painter()
+                    .layout_no_wrap(shortcut.to_owned(), shortcut_font, sc_color);
+                let sx = rect.right() - PAD_X - sc_galley.size().x;
+                ui.painter().galley(
+                    Pos2::new(sx, cy - sc_galley.size().y * 0.5),
+                    sc_galley,
+                    sc_color,
+                );
+            }
+            Trailing::SubmenuArrow => {
+                let arrow_rect = Rect::from_center_size(
+                    Pos2::new(rect.right() - PAD_X - SUBMENU_ARROW_W * 0.5, cy),
+                    Vec2::splat(SUBMENU_ARROW_W),
+                );
+                let arrow_color = if hovered || is_submenu_open {
+                    MENU_TEXT_HOVER
+                } else {
+                    MENU_SHORTCUT
+                };
+                ui.painter()
+                    .add(SubMenuButton::arrow_shape(arrow_rect, arrow_color));
+            }
         }
     }
 
@@ -390,6 +623,16 @@ fn draw_checkmark(painter: &egui::Painter, center: Pos2, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
 
     #[test]
     fn menu_bar_items_have_comfortable_padding_and_gaps() {
@@ -440,14 +683,14 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 egui::Panel::top("menu bar").show(ui, |ui| {
                     bar(ui, |ui| {
-                        r_file = bar_menu(ui, "File", |ui| {
+                        r_file = bar_menu(ui, "&File", |ui| {
                             file_open = true;
-                            let _ = item(ui, "Quit");
+                            let _ = item(ui, "&Quit");
                         })
                         .rect;
-                        r_view = bar_menu(ui, "View", |ui| {
+                        r_view = bar_menu(ui, "&View", |ui| {
                             view_open = true;
-                            let _ = item(ui, "Settings");
+                            let _ = item(ui, "&Settings");
                         })
                         .rect;
                     });
@@ -500,6 +743,129 @@ mod tests {
         assert!(
             file_open && !view_open,
             "expected hovering back to File to switch immediately (file_open={file_open}, view_open={view_open})"
+        );
+    }
+
+    #[test]
+    fn alt_mnemonics_open_menus_switch_with_arrows_and_trigger_items() {
+        let ctx = egui::Context::default();
+
+        let run = |input: egui::RawInput| {
+            let mut file_open = false;
+            let mut view_open = false;
+            let mut quit_clicked = false;
+            let mut settings_clicked = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::top("menu bar").show(ui, |ui| {
+                    bar(ui, |ui| {
+                        bar_menu(ui, "&File", |ui| {
+                            file_open = true;
+                            if item(ui, "&Quit").clicked() {
+                                quit_clicked = true;
+                                ui.close();
+                            }
+                        });
+                        bar_menu(ui, "&View", |ui| {
+                            view_open = true;
+                            if item(ui, "&Settings").clicked() {
+                                settings_clicked = true;
+                                ui.close();
+                            }
+                        });
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            (file_open, view_open, quit_clicked, settings_clicked)
+        };
+
+        // Frame 0: discover top-level menu mnemonics.
+        let (file_open, view_open, _, _) = run(egui::RawInput::default());
+        assert!(!file_open && !view_open);
+
+        // Alt+F opens File (and does not trigger any item on the opening frame).
+        let mut alt_f = egui::RawInput::default();
+        alt_f.events.push(key_event(Key::F, Modifiers::ALT));
+        let (file_open, view_open, quit_clicked, _) = run(alt_f);
+        assert!(file_open && !view_open && !quit_clicked, "Alt+F should open File");
+
+        // ArrowRight switches from File to View.
+        let mut right = egui::RawInput::default();
+        right.events.push(key_event(Key::ArrowRight, Modifiers::NONE));
+        let (file_open, view_open, _, _) = run(right);
+        assert!(!file_open && view_open, "ArrowRight should switch to View");
+
+        // Pressing 'S' while View is open activates "&Settings".
+        let mut press_s = egui::RawInput::default();
+        press_s.events.push(key_event(Key::S, Modifiers::NONE));
+        let (_, _, _, settings_clicked) = run(press_s);
+        assert!(settings_clicked, "Mnemonic 'S' should trigger Settings inside View");
+
+        // After ui.close(), View should be closed on next frame.
+        let (file_open, view_open, _, _) = run(egui::RawInput::default());
+        assert!(!file_open && !view_open, "Menu should close after mnemonic action");
+
+        // Alt+F then 'Q' triggers "&Quit".
+        let mut alt_f2 = egui::RawInput::default();
+        alt_f2.events.push(key_event(Key::F, Modifiers::ALT));
+        run(alt_f2);
+        let mut press_q = egui::RawInput::default();
+        press_q.events.push(key_event(Key::Q, Modifiers::NONE));
+        let (_, _, quit_clicked, _) = run(press_q);
+        assert!(quit_clicked, "Mnemonic 'Q' should trigger Quit inside File");
+    }
+
+    #[test]
+    fn nested_submenu_opens_by_mnemonic_and_isolates_parent_mnemonics() {
+        let ctx = egui::Context::default();
+
+        let run = |input: egui::RawInput| {
+            let mut sub_open = false;
+            let mut parent_t_clicked = false;
+            let mut child_t_clicked = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::top("menu bar").show(ui, |ui| {
+                    bar(ui, |ui| {
+                        bar_menu(ui, "&Layers", |ui| {
+                            if item(ui, "&Trails").clicked() {
+                                parent_t_clicked = true;
+                            }
+                            submenu_indented(ui, "&Color Mode", |ui| {
+                                sub_open = true;
+                                if item(ui, "&Tacview").clicked() {
+                                    child_t_clicked = true;
+                                    ui.close();
+                                }
+                            });
+                        });
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            (sub_open, parent_t_clicked, child_t_clicked)
+        };
+
+        // Frame 0: discover bar mnemonics.
+        run(egui::RawInput::default());
+
+        // Alt+L opens Layers.
+        let mut alt_l = egui::RawInput::default();
+        alt_l.events.push(key_event(Key::L, Modifiers::ALT));
+        run(alt_l);
+
+        // Pressing 'C' opens the "&Color Mode" submenu.
+        let mut press_c = egui::RawInput::default();
+        press_c.events.push(key_event(Key::C, Modifiers::NONE));
+        let (sub_open, _, _) = run(press_c);
+        assert!(sub_open, "Mnemonic 'C' should open nested submenu");
+
+        // Pressing 'T' while submenu is open activates child "&Tacview", NOT parent "&Trails".
+        let mut press_t = egui::RawInput::default();
+        press_t.events.push(key_event(Key::T, Modifiers::NONE));
+        let (_, parent_t_clicked, child_t_clicked) = run(press_t);
+        assert!(
+            child_t_clicked && !parent_t_clicked,
+            "Child submenu should receive 'T' without firing parent item (parent={parent_t_clicked}, child={child_t_clicked})"
         );
     }
 }

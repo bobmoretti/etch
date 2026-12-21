@@ -176,14 +176,17 @@ impl GuiRenderer {
                 return;
             };
             patch_rgba_subrect(
-                &mut existing.pixels,
-                existing.width,
-                existing.height,
-                x0 as u32,
-                y0 as u32,
-                &patch_bytes,
-                patch_w,
-                patch_h,
+                RgbaImageMut {
+                    pixels: &mut existing.pixels,
+                    width: existing.width,
+                    height: existing.height,
+                },
+                RgbaPatch {
+                    origin: [x0 as u32, y0 as u32],
+                    pixels: &patch_bytes,
+                    width: patch_w,
+                    height: patch_h,
+                },
             );
             let name = format!("egui texture {id:?}");
             let desc = TextureDesc {
@@ -220,29 +223,34 @@ impl GuiRenderer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn patch_rgba_subrect(
-    dst: &mut [u8],
-    dst_w: u32,
-    dst_h: u32,
-    x0: u32,
-    y0: u32,
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-) {
-    let copy_w = src_w.min(dst_w.saturating_sub(x0)) as usize;
-    let copy_h = src_h.min(dst_h.saturating_sub(y0)) as usize;
+struct RgbaImageMut<'a> {
+    pixels: &'a mut [u8],
+    width: u32,
+    height: u32,
+}
+
+struct RgbaPatch<'a> {
+    origin: [u32; 2],
+    pixels: &'a [u8],
+    width: u32,
+    height: u32,
+}
+
+fn patch_rgba_subrect(dst: RgbaImageMut<'_>, patch: RgbaPatch<'_>) {
+    let [x0, y0] = patch.origin;
+    let copy_w = patch.width.min(dst.width.saturating_sub(x0)) as usize;
+    let copy_h = patch.height.min(dst.height.saturating_sub(y0)) as usize;
     if copy_w == 0 || copy_h == 0 {
         return;
     }
-    let dst_stride = dst_w as usize * 4;
-    let src_stride = src_w as usize * 4;
+    let dst_stride = dst.width as usize * 4;
+    let src_stride = patch.width as usize * 4;
     let row_bytes = copy_w * 4;
     for row in 0..copy_h {
         let dst_off = (y0 as usize + row) * dst_stride + x0 as usize * 4;
         let src_off = row * src_stride;
-        dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+        dst.pixels[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&patch.pixels[src_off..src_off + row_bytes]);
     }
 }
 
@@ -291,7 +299,19 @@ mod tests {
             1, 2, 3, 4, 5, 6, 7, 8, // row 0
             9, 10, 11, 12, 13, 14, 15, 16, // row 1
         ];
-        patch_rgba_subrect(&mut dst, 4, 4, 1, 2, &src, 2, 2);
+        patch_rgba_subrect(
+            RgbaImageMut {
+                pixels: &mut dst,
+                width: 4,
+                height: 4,
+            },
+            RgbaPatch {
+                origin: [1, 2],
+                pixels: &src,
+                width: 2,
+                height: 2,
+            },
+        );
         // Pixel (1, 2) -> offset ((2 * 4) + 1) * 4 = 36.
         assert_eq!(&dst[36..44], &[1, 2, 3, 4, 5, 6, 7, 8]);
         // Pixel (1, 3) -> offset ((3 * 4) + 1) * 4 = 52.

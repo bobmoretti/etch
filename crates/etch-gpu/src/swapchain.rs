@@ -80,6 +80,16 @@ impl SwapchainImage {
     }
 }
 
+/// Inputs needed to create or rebuild a [`Swapchain`].
+struct SwapchainCreateContext<'a> {
+    device: &'a Device,
+    surface_loader: &'a khr::surface::Instance,
+    surface: vk::SurfaceKHR,
+    desired_extent: vk::Extent2D,
+    wanted_mode: PresentMode,
+    old_swapchain: vk::SwapchainKHR,
+}
+
 impl Swapchain {
     pub fn new(
         instance: &ash::Instance,
@@ -96,12 +106,14 @@ impl Swapchain {
         Self::create(
             loader,
             present_wait,
-            device,
-            surface_loader,
-            surface,
-            desired_extent,
-            wanted_mode,
-            vk::SwapchainKHR::null(),
+            &SwapchainCreateContext {
+                device,
+                surface_loader,
+                surface,
+                desired_extent,
+                wanted_mode,
+                old_swapchain: vk::SwapchainKHR::null(),
+            },
         )
     }
 
@@ -120,12 +132,14 @@ impl Swapchain {
         let Some(new) = Self::try_create(
             self.loader.clone(),
             self.present_wait.clone(),
-            device,
-            surface_loader,
-            surface,
-            desired_extent,
-            self.wanted_mode,
-            self.handle,
+            &SwapchainCreateContext {
+                device,
+                surface_loader,
+                surface,
+                desired_extent,
+                wanted_mode: self.wanted_mode,
+                old_swapchain: self.handle,
+            },
         ) else {
             return false;
         };
@@ -161,35 +175,22 @@ impl Swapchain {
         self.last_waited_present_id = 0;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn create(
         loader: khr::swapchain::Device,
         present_wait: Option<khr::present_wait::Device>,
-        device: &Device,
-        surface_loader: &khr::surface::Instance,
-        surface: vk::SurfaceKHR,
-        desired_extent: vk::Extent2D,
-        wanted_mode: PresentMode,
-        old_swapchain: vk::SwapchainKHR,
+        ctx: &SwapchainCreateContext<'_>,
     ) -> Self {
-        if let Some(swapchain) = Self::try_create(
-            loader.clone(),
-            present_wait.clone(),
-            device,
-            surface_loader,
-            surface,
-            desired_extent,
-            wanted_mode,
-            old_swapchain,
-        ) {
+        if let Some(swapchain) = Self::try_create(loader.clone(), present_wait.clone(), ctx) {
             return swapchain;
         }
         // Surface is minimized (0x0) at startup: query format so pipelines can be created,
         // and leave the swapchain handle null until the first non-zero recreate.
-        // SAFETY: `device.gpu` and `surface` belong to the same Vulkan instance.
-        let formats =
-            unsafe { surface_loader.get_physical_device_surface_formats(device.gpu, surface) }
-                .expect("Failed to query surface formats.");
+        // SAFETY: `ctx.device.gpu` and `ctx.surface` belong to the same Vulkan instance.
+        let formats = unsafe {
+            ctx.surface_loader
+                .get_physical_device_surface_formats(ctx.device.gpu, ctx.surface)
+        }
+        .expect("Failed to query surface formats.");
         let format = pick_surface_format(&formats);
         Swapchain {
             loader,
@@ -203,7 +204,7 @@ impl Swapchain {
                 height: 0,
             },
             present_mode: vk::PresentModeKHR::FIFO,
-            wanted_mode,
+            wanted_mode: ctx.wanted_mode,
             render_done: Vec::new(),
             next_present_id: 1,
             last_present_id: 0,
@@ -211,17 +212,19 @@ impl Swapchain {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_create(
         loader: khr::swapchain::Device,
         present_wait: Option<khr::present_wait::Device>,
-        device: &Device,
-        surface_loader: &khr::surface::Instance,
-        surface: vk::SurfaceKHR,
-        desired_extent: vk::Extent2D,
-        wanted_mode: PresentMode,
-        old_swapchain: vk::SwapchainKHR,
+        ctx: &SwapchainCreateContext<'_>,
     ) -> Option<Self> {
+        let &SwapchainCreateContext {
+            device,
+            surface_loader,
+            surface,
+            desired_extent,
+            wanted_mode,
+            old_swapchain,
+        } = ctx;
         let gpu = device.gpu;
         // SAFETY: `gpu` and `surface` belong to the same Vulkan instance.
         let caps = unsafe { surface_loader.get_physical_device_surface_capabilities(gpu, surface) }

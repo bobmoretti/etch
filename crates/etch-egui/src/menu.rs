@@ -332,11 +332,13 @@ fn submenu_row(
     let response = row_inner(
         ui,
         label,
-        Trailing::SubmenuArrow,
-        leading,
-        true,
-        None,
-        is_open,
+        RowOptions {
+            trailing: Trailing::SubmenuArrow,
+            leading,
+            enabled: true,
+            custom_fg: None,
+            is_submenu_open: is_open,
+        },
     );
 
     if response.has_focus() {
@@ -430,6 +432,15 @@ pub fn radio_row(ui: &mut Ui, selected: bool, label: &str) -> Response {
     row(ui, label, "", Leading::Radio(selected), true, None)
 }
 
+#[derive(Clone, Copy)]
+struct RowOptions<'a> {
+    trailing: Trailing<'a>,
+    leading: Leading,
+    enabled: bool,
+    custom_fg: Option<Color32>,
+    is_submenu_open: bool,
+}
+
 fn row(
     ui: &mut Ui,
     label: &str,
@@ -443,18 +454,27 @@ fn row(
     } else {
         Trailing::Shortcut(shortcut)
     };
-    row_inner(ui, label, trailing, leading, enabled, custom_fg, false)
+    row_inner(
+        ui,
+        label,
+        RowOptions {
+            trailing,
+            leading,
+            enabled,
+            custom_fg,
+            is_submenu_open: false,
+        },
+    )
 }
 
-fn row_inner(
-    ui: &mut Ui,
-    label: &str,
-    trailing: Trailing<'_>,
-    leading: Leading,
-    enabled: bool,
-    custom_fg: Option<Color32>,
-    is_submenu_open: bool,
-) -> Response {
+fn row_inner(ui: &mut Ui, label: &str, opts: RowOptions<'_>) -> Response {
+    let RowOptions {
+        trailing,
+        leading,
+        enabled,
+        custom_fg,
+        is_submenu_open,
+    } = opts;
     let font = FontId::proportional(13.0);
     let shortcut_font = FontId::monospace(11.5);
     let parsed = ParsedLabel::parse(label);

@@ -268,6 +268,9 @@ pub struct Text {
     page_receiver: Receiver<Page>,
     /// Displayed font size, in pixels per em.
     size: f32,
+    /// When true (default), anchors and baselines round to whole pixels for 1:1 texel crispness.
+    /// Disable for smoothly moving labels (e.g. radar tracks) to avoid 1-pixel staircase jitter.
+    pixel_snap: bool,
     /// Glyphs being drawn.
     current: Generation,
     /// Glyphs being rasterized to replace `current`.
@@ -309,6 +312,7 @@ impl Text {
             page_sender,
             page_receiver,
             size: px,
+            pixel_snap: true,
             current: Generation::new(0, px, PRELOADED),
             next: None,
             discarded: Vec::new(),
@@ -328,6 +332,22 @@ impl Text {
     /// until [`Text::rebuild`] has replaced them.
     pub fn set_size(&mut self, px: f32) {
         self.size = px;
+    }
+
+    /// Controls whether subsequent strings snap anchors and baselines to whole pixels (`true` by
+    /// default). Disable for smoothly moving labels so they glide at sub-pixel precision.
+    pub fn set_pixel_snap(&mut self, snap: bool) {
+        self.pixel_snap = snap;
+    }
+
+    /// Returns whether new strings snap to whole pixels.
+    pub fn pixel_snap(&self) -> bool {
+        self.pixel_snap
+    }
+
+    #[inline]
+    fn snap(&self, v: f32) -> f32 {
+        if self.pixel_snap { v.round() } else { v }
     }
 
     /// Returns true if glyphs are being drawn at the size they were rasterized for.
@@ -421,8 +441,8 @@ impl Text {
         }
 
         let scale = self.size / self.current.px;
-        let left = anchor[0].round();
-        let baseline = (anchor[1] + (line.ascent - line.descent) * scale / 2.0).round();
+        let left = self.snap(anchor[0]);
+        let baseline = self.snap(anchor[1] + (line.ascent - line.descent) * scale / 2.0);
         let color = u32::from_le_bytes(style.color);
         let mut pen = left;
         for ch in text.chars().filter(|ch| !ch.is_control()) {
@@ -505,9 +525,9 @@ impl Text {
         let scale = self.size / self.current.px;
         let line_height = (line_metrics.ascent + line_metrics.descent) * scale;
         let line_step = (line_height * 1.18).round();
-        let left = anchor[0].round();
+        let left = self.snap(anchor[0]);
         let first_baseline =
-            (anchor[1] + (line_metrics.ascent - line_metrics.descent) * scale / 2.0).round();
+            self.snap(anchor[1] + (line_metrics.ascent - line_metrics.descent) * scale / 2.0);
 
         let mut max_right = left;
         for (i, (text, rgba)) in lines.iter().enumerate() {
@@ -595,14 +615,14 @@ impl Text {
             [0.0, 0.0]
         };
 
-        let box_left = (anchor[0] + pad_x * (1.0 - 2.0 * align_x) - block_w * align_x).round();
-        let text_top = (anchor[1] + pad_y * (1.0 - 2.0 * align_y) - total_h * align_y).round();
-        let first_baseline = (text_top + line_metrics.ascent * scale).round();
+        let box_left = self.snap(anchor[0] + pad_x * (1.0 - 2.0 * align_x) - block_w * align_x);
+        let text_top = self.snap(anchor[1] + pad_y * (1.0 - 2.0 * align_y) - total_h * align_y);
+        let first_baseline = self.snap(text_top + line_metrics.ascent * scale);
 
         for (i, ((text, rgba), &w)) in lines.iter().zip(&widths).enumerate() {
             let baseline = first_baseline + i as f32 * line_step;
             let color = u32::from_le_bytes(*rgba);
-            let mut pen = (box_left + (block_w - w) * align_x).round();
+            let mut pen = self.snap(box_left + (block_w - w) * align_x);
             for ch in text.chars().filter(|ch| !ch.is_control()) {
                 let Some(glyph) = self.current.table.entry(ch) else {
                     continue;

@@ -835,10 +835,22 @@ fn prepare_file_load(
     }
 }
 
-fn read_image_layout(path: &Path, max_dim: u32) -> Result<Layout, TextureError> {
-    let reader = ::image::ImageReader::open(path)?
+fn open_image_reader(path: &Path) -> Result<::image::ImageReader<std::io::BufReader<File>>, TextureError> {
+    let mut reader = ::image::ImageReader::open(path)?
         .with_guessed_format()
         .map_err(|e| TextureError::Image(e.to_string()))?;
+    // Allow high-resolution local textures (e.g. 16k x 16k RGBA8 = 1 GiB) without tripping
+    // `image`'s default 512 MiB allocation guardrail; GPU `max_image_dimension2_d` is still enforced.
+    let mut limits = ::image::Limits::default();
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    limits.max_alloc = Some(4 * 1024 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+fn read_image_layout(path: &Path, max_dim: u32) -> Result<Layout, TextureError> {
+    let reader = open_image_reader(path)?;
     let (width, height) = reader
         .into_dimensions()
         .map_err(|e| TextureError::Image(e.to_string()))?;
@@ -882,9 +894,7 @@ fn read_image_layout(path: &Path, max_dim: u32) -> Result<Layout, TextureError> 
 }
 
 fn decode_image_mips(path: &Path, layout: &Layout, dst: &mut [u8]) -> Result<(), TextureError> {
-    let rgba = ::image::ImageReader::open(path)?
-        .with_guessed_format()
-        .map_err(|e| TextureError::Image(e.to_string()))?
+    let rgba = open_image_reader(path)?
         .decode()
         .map_err(|e| TextureError::Image(e.to_string()))?
         .into_rgba8();

@@ -1,4 +1,4 @@
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
 use ash::{ext::debug_utils, khr, vk};
 use gpu_allocator::vulkan::Allocation;
@@ -13,6 +13,8 @@ pub struct Device {
     pub queue_family: u32,
     pub queue: vk::Queue,
     pub properties: vk::PhysicalDeviceProperties,
+    /// Whether `VK_KHR_present_id` and `VK_KHR_present_wait` are enabled for low-latency pacing.
+    pub present_wait_enabled: bool,
     debug_utils: Option<debug_utils::Device>,
 }
 
@@ -59,20 +61,23 @@ impl Device {
         // SAFETY: `gpu` is a valid physical device from `instance`.
         let available_exts = unsafe { instance.raw.enumerate_device_extension_properties(gpu) }
             .expect("Failed to enumerate device extensions.");
-        assert!(
+        let has_ext = |target: &CStr| {
             available_exts.iter().any(|ext| {
                 ext.extension_name_as_c_str()
-                    .is_ok_and(|name| name == khr::swapchain::NAME)
-            }),
+                    .is_ok_and(|name| name == target)
+            })
+        };
+        assert!(
+            has_ext(khr::swapchain::NAME),
             "GPU does not support VK_KHR_swapchain."
         );
+        let has_present_wait_exts =
+            has_ext(khr::present_id::NAME) && has_ext(khr::present_wait::NAME);
 
         let queue_priorities = [1.0_f32];
         let qcis = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&queue_priorities)];
-
-        let device_extensions = [khr::swapchain::NAME.as_ptr()];
 
         // SAFETY: `gpu` is a valid physical device from `instance`.
         let bc7 = unsafe {
@@ -95,9 +100,16 @@ impl Device {
 
         let mut supported_vk12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut supported_vk13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut supported_present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+        let mut supported_present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
         let mut supported_features2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut supported_vk12)
             .push_next(&mut supported_vk13);
+        if has_present_wait_exts {
+            supported_features2 = supported_features2
+                .push_next(&mut supported_present_id)
+                .push_next(&mut supported_present_wait);
+        }
         // SAFETY: `gpu` supports Vulkan 1.3+ (verified above); chained structs stay alive across the call.
         unsafe {
             instance
@@ -105,6 +117,9 @@ impl Device {
                 .get_physical_device_features2(gpu, &mut supported_features2)
         };
         let supported_vk10 = supported_features2.features;
+        let present_wait_enabled = has_present_wait_exts
+            && supported_present_id.present_id == vk::TRUE
+            && supported_present_wait.present_wait == vk::TRUE;
         assert!(
             supported_vk10.sampler_anisotropy == vk::TRUE
                 && supported_vk10.texture_compression_bc == vk::TRUE,
@@ -130,6 +145,12 @@ impl Device {
             "GPU missing required Vulkan 1.3 features (synchronization2, dynamicRendering)."
         );
 
+        let mut device_extensions = vec![khr::swapchain::NAME.as_ptr()];
+        if present_wait_enabled {
+            device_extensions.push(khr::present_id::NAME.as_ptr());
+            device_extensions.push(khr::present_wait::NAME.as_ptr());
+        }
+
         let vk10 = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(true)
             .texture_compression_bc(true);
@@ -147,13 +168,22 @@ impl Device {
         let mut vk13 = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
             .dynamic_rendering(true);
+        let mut present_id_features =
+            vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let mut present_wait_features =
+            vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
 
-        let dci = vk::DeviceCreateInfo::default()
+        let mut dci = vk::DeviceCreateInfo::default()
             .enabled_extension_names(&device_extensions)
             .queue_create_infos(&qcis)
             .enabled_features(&vk10)
             .push_next(&mut vk12)
             .push_next(&mut vk13);
+        if present_wait_enabled {
+            dci = dci
+                .push_next(&mut present_id_features)
+                .push_next(&mut present_wait_features);
+        }
 
         // SAFETY: All requested extensions and features were verified above and all referenced
         // structs live across the call.
@@ -173,6 +203,7 @@ impl Device {
             queue_family,
             queue,
             properties,
+            present_wait_enabled,
             debug_utils,
         };
         // SAFETY: `gpu`, `device.raw`, and `queue` are valid handles from this instance/device

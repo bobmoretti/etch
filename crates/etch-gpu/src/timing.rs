@@ -1,7 +1,14 @@
 use std::time::{Duration, Instant};
 
 const REPORT_PERIOD: Duration = Duration::from_secs(10);
-const NAMES: [&str; 5] = ["between", "record+submit", "present", "fence", "acquire"];
+const NAMES: [&str; 6] = [
+    "between",
+    "record+submit",
+    "present",
+    "fence",
+    "present_wait",
+    "acquire",
+];
 
 /// Accumulates per-phase CPU timings of `render_frame` and logs a summary (fps, avg/max
 /// per phase) at debug level every `REPORT_PERIOD`.
@@ -12,8 +19,8 @@ pub(super) struct FrameTimings {
     window_start: Instant,
     last_end: Option<Instant>,
     n: u32,
-    sum: [Duration; 5],
-    max: [Duration; 5],
+    sum: [Duration; 6],
+    max: [Duration; 6],
 }
 
 impl FrameTimings {
@@ -22,16 +29,18 @@ impl FrameTimings {
             window_start: Instant::now(),
             last_end: None,
             n: 0,
-            sum: [Duration::ZERO; 5],
-            max: [Duration::ZERO; 5],
+            sum: [Duration::ZERO; 6],
+            max: [Duration::ZERO; 6],
         }
     }
 
     /// `start` is when the frame began; `phases` are record+submit, present, and the waits
-    /// for the next frame's fence and image.
-    pub fn record(&mut self, start: Instant, phases: [Duration; 4]) {
+    /// for the next frame's fence, display presentation, and swapchain image.
+    pub fn record(&mut self, start: Instant, phases: [Duration; 5]) {
         let between = self.last_end.map_or(Duration::ZERO, |e| start - e);
-        let all = [between, phases[0], phases[1], phases[2], phases[3]];
+        let all = [
+            between, phases[0], phases[1], phases[2], phases[3], phases[4],
+        ];
         for i in 0..all.len() {
             self.sum[i] += all[i];
             self.max[i] = self.max[i].max(all[i]);

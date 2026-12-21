@@ -30,8 +30,13 @@ pub(super) const ACQUIRED: ImageState = ImageState {
     access: vk::AccessFlags2::NONE,
 };
 
+/// Safety timeout for `vkWaitForPresentKHR` so occluded or minimized windows cannot wedge the
+/// event loop indefinitely.
+const PRESENT_WAIT_TIMEOUT_NS: u64 = 250_000_000;
+
 pub(super) struct Swapchain {
     loader: khr::swapchain::Device,
+    present_wait: Option<khr::present_wait::Device>,
     pub handle: vk::SwapchainKHR,
     pub images: Vec<vk::Image>,
     pub image_views: Vec<vk::ImageView>,
@@ -41,6 +46,12 @@ pub(super) struct Swapchain {
     /// Requested synchronization mode; applied when the swapchain is rebuilt.
     pub wanted_mode: PresentMode,
     render_done: Vec<vk::Semaphore>,
+    /// Next strictly increasing non-zero `VkPresentIdKHR` for this swapchain.
+    next_present_id: u64,
+    /// Highest `presentId` accepted by `vkQueuePresentKHR` on this swapchain (0 = none).
+    last_present_id: u64,
+    /// Highest `presentId` already waited on via `vkWaitForPresentKHR`.
+    last_waited_present_id: u64,
 }
 
 /// An acquired swapchain image and the presentation wait semaphore.
@@ -79,8 +90,12 @@ impl Swapchain {
         wanted_mode: PresentMode,
     ) -> Self {
         let loader = khr::swapchain::Device::new(instance, &device.raw);
+        let present_wait = device
+            .present_wait_enabled
+            .then(|| khr::present_wait::Device::new(instance, &device.raw));
         Self::create(
             loader,
+            present_wait,
             device,
             surface_loader,
             surface,
@@ -104,6 +119,7 @@ impl Swapchain {
         unsafe { device.raw.device_wait_idle() }.expect("Failed to wait for device idle.");
         let Some(new) = Self::try_create(
             self.loader.clone(),
+            self.present_wait.clone(),
             device,
             surface_loader,
             surface,
@@ -140,10 +156,15 @@ impl Swapchain {
         self.image_views.clear();
         self.images.clear();
         self.handle = vk::SwapchainKHR::null();
+        self.next_present_id = 1;
+        self.last_present_id = 0;
+        self.last_waited_present_id = 0;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create(
         loader: khr::swapchain::Device,
+        present_wait: Option<khr::present_wait::Device>,
         device: &Device,
         surface_loader: &khr::surface::Instance,
         surface: vk::SurfaceKHR,
@@ -153,6 +174,7 @@ impl Swapchain {
     ) -> Self {
         if let Some(swapchain) = Self::try_create(
             loader.clone(),
+            present_wait.clone(),
             device,
             surface_loader,
             surface,
@@ -171,6 +193,7 @@ impl Swapchain {
         let format = pick_surface_format(&formats);
         Swapchain {
             loader,
+            present_wait,
             handle: vk::SwapchainKHR::null(),
             images: Vec::new(),
             image_views: Vec::new(),
@@ -182,11 +205,16 @@ impl Swapchain {
             present_mode: vk::PresentModeKHR::FIFO,
             wanted_mode,
             render_done: Vec::new(),
+            next_present_id: 1,
+            last_present_id: 0,
+            last_waited_present_id: 0,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_create(
         loader: khr::swapchain::Device,
+        present_wait: Option<khr::present_wait::Device>,
         device: &Device,
         surface_loader: &khr::surface::Instance,
         surface: vk::SurfaceKHR,
@@ -321,6 +349,7 @@ impl Swapchain {
 
         Some(Swapchain {
             loader,
+            present_wait,
             handle,
             images,
             image_views,
@@ -329,6 +358,9 @@ impl Swapchain {
             present_mode,
             wanted_mode,
             render_done,
+            next_present_id: 1,
+            last_present_id: 0,
+            last_waited_present_id: 0,
         })
     }
 
@@ -369,8 +401,20 @@ impl Swapchain {
         }
     }
 
+    /// Whether `VK_KHR_present_wait` pacing should be used for the active swapchain mode.
+    /// Enabled for VSync modes (`FIFO` / `FIFO_RELAXED`) so input sampling aligns to scanout
+    /// without throttling uncapped `IMMEDIATE` / `MAILBOX` presentation.
+    fn present_wait_active(&self) -> bool {
+        self.present_wait.is_some()
+            && self.handle != vk::SwapchainKHR::null()
+            && matches!(
+                self.present_mode,
+                vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED
+            )
+    }
+
     /// Returns `Ok(true)` when the swapchain should be recreated before the next frame.
-    pub fn present(&self, queue: vk::Queue, img: SwapchainImage) -> Result<bool, vk::Result> {
+    pub fn present(&mut self, queue: vk::Queue, img: SwapchainImage) -> Result<bool, vk::Result> {
         debug_assert_eq!(
             img.state.layout,
             vk::ImageLayout::PRESENT_SRC_KHR,
@@ -379,18 +423,83 @@ impl Swapchain {
         let swapchains = [self.handle];
         let indices = [img.index];
         let waits = [img.render_done];
-        let present_info = vk::PresentInfoKHR::default()
+        let assigned_id = self.present_wait_active().then_some(self.next_present_id);
+        let present_ids = [assigned_id.unwrap_or(0)];
+        let mut present_id_info = vk::PresentIdKHR::default().present_ids(&present_ids);
+        let mut present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(&waits)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        if assigned_id.is_some() {
+            present_info = present_info.push_next(&mut present_id_info);
+        }
         // SAFETY: `img` was acquired from `self.handle`, transitioned to `PRESENT_SRC_KHR`,
-        // and its `render_done` semaphore has a pending signal from the render submission.
+        // its `render_done` semaphore has a pending signal from the render submission, and
+        // `present_id_info`/`present_ids` stay alive across the call when chained.
         match unsafe { self.loader.queue_present(queue, &present_info) } {
-            Ok(suboptimal) => Ok(suboptimal),
+            Ok(suboptimal) => {
+                if let Some(id) = assigned_id {
+                    self.last_present_id = id;
+                    self.next_present_id += 1;
+                }
+                Ok(suboptimal)
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(true),
             Err(e) => Err(e),
         }
     }
+
+    /// Waits for presentation to reach `last_present_id - (frames_in_flight - 1)` when
+    /// `VK_KHR_present_wait` is active, keeping queued presentation depth bounded by
+    /// `frames_in_flight` and aligning input sampling to vblank.
+    ///
+    /// Returns `Ok(true)` if the swapchain became suboptimal or out of date.
+    pub fn wait_for_present(&mut self, frames_in_flight: usize) -> Result<bool, vk::Result> {
+        if !self.present_wait_active() {
+            return Ok(false);
+        }
+        let Some(target_id) = present_wait_target(self.last_present_id, frames_in_flight) else {
+            return Ok(false);
+        };
+        if target_id <= self.last_waited_present_id {
+            return Ok(false);
+        }
+        let Some(present_wait) = &self.present_wait else {
+            return Ok(false);
+        };
+        // SAFETY: `self.handle` is a live swapchain created on the same device as `present_wait`,
+        // and `target_id` is a non-zero `presentId` previously accepted by `queue_present` on it.
+        match unsafe {
+            present_wait.wait_for_present(self.handle, target_id, PRESENT_WAIT_TIMEOUT_NS)
+        } {
+            Ok(()) => {
+                self.last_waited_present_id = target_id;
+                Ok(false)
+            }
+            Err(vk::Result::SUBOPTIMAL_KHR) => {
+                self.last_waited_present_id = target_id;
+                Ok(true)
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(true),
+            Err(vk::Result::TIMEOUT) => {
+                log::debug!(
+                    "vkWaitForPresentKHR timed out after {} ms (id {target_id})",
+                    PRESENT_WAIT_TIMEOUT_NS / 1_000_000
+                );
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Computes the `presentId` to wait on after `last_present_id` was accepted, bounding presentation
+/// queue depth to `frames_in_flight` (`1` waits on the frame just presented; `2` waits on the
+/// previous one). Returns `None` until enough frames have been presented.
+fn present_wait_target(last_present_id: u64, frames_in_flight: usize) -> Option<u64> {
+    let lag = (frames_in_flight.max(1) - 1) as u64;
+    let target = last_present_id.saturating_sub(lag);
+    (target > 0).then_some(target)
 }
 
 fn pick_surface_format(formats: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR {
@@ -403,4 +512,24 @@ fn pick_surface_format(formats: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR
                 && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         })
         .unwrap_or(formats[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::present_wait_target;
+
+    #[test]
+    fn present_wait_target_tracks_frames_in_flight() {
+        assert_eq!(present_wait_target(0, 1), None);
+        assert_eq!(present_wait_target(1, 1), Some(1));
+        assert_eq!(present_wait_target(5, 1), Some(5));
+
+        assert_eq!(present_wait_target(0, 2), None);
+        assert_eq!(present_wait_target(1, 2), None);
+        assert_eq!(present_wait_target(2, 2), Some(1));
+        assert_eq!(present_wait_target(5, 2), Some(4));
+
+        assert_eq!(present_wait_target(2, 3), None);
+        assert_eq!(present_wait_target(3, 3), Some(1));
+    }
 }

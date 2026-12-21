@@ -48,8 +48,9 @@ use texture::Textures;
 pub use texture::{PixelFormat, Texture, TextureDesc, TextureHandle};
 use timing::FrameTimings;
 
-/// Maximum number of frames in flight.
-pub const FRAMES_IN_FLIGHT: usize = 2;
+/// Default maximum number of frames in flight (minimizes input-to-photon latency).
+/// Adjust per [`VulkanCore`] with [`VulkanCore::set_frames_in_flight`].
+pub const DEFAULT_FRAMES_IN_FLIGHT: usize = 1;
 
 static NEXT_CORE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -60,16 +61,24 @@ struct Prepared {
     image: SwapchainImage,
 }
 
-#[derive(Default)]
 struct RenderSubmissions {
     last_submitted: u64,
     completed_through: u64,
-    pending: [Option<u64>; FRAMES_IN_FLIGHT],
+    pending: Vec<Option<u64>>,
 }
 
 impl RenderSubmissions {
+    fn new(frames_in_flight: usize) -> Self {
+        assert!(frames_in_flight > 0, "frames_in_flight must be at least 1.");
+        Self {
+            last_submitted: 0,
+            completed_through: 0,
+            pending: vec![None; frames_in_flight],
+        }
+    }
+
     fn next_slot(&self) -> usize {
-        (self.last_submitted % FRAMES_IN_FLIGHT as u64) as usize
+        (self.last_submitted % self.pending.len() as u64) as usize
     }
 
     fn record_submit(&mut self, slot: usize) {
@@ -80,12 +89,20 @@ impl RenderSubmissions {
 
     fn record_wait(&mut self, slot: usize) {
         if let Some(submission) = self.pending[slot].take() {
-            // Slots are waited on in strict FIFO order (`next_slot` alternates through
-            // `0..FRAMES_IN_FLIGHT`), so `submission` is always `completed_through + 1`
+            // Slots are waited on in strict FIFO order (`next_slot` cycles through
+            // `0..pending.len()`), so `submission` is always `completed_through + 1`
             // and all earlier submissions were already waited on.
             debug_assert_eq!(submission, self.completed_through + 1);
             self.completed_through = self.completed_through.max(submission);
         }
+    }
+
+    /// Resets slot tracking for a new frame-slot count after the GPU has gone idle.
+    fn resize_idle(&mut self, frames_in_flight: usize) {
+        assert!(frames_in_flight > 0, "frames_in_flight must be at least 1.");
+        self.completed_through = self.last_submitted;
+        self.pending.clear();
+        self.pending.resize(frames_in_flight, None);
     }
 }
 
@@ -97,14 +114,16 @@ pub struct VulkanCore {
     // ManuallyDrop so it can be dropped before the device is destroyed.
     allocator: ManuallyDrop<Allocator>,
     swapchain: Swapchain,
-    frames: [Frame; FRAMES_IN_FLIGHT],
+    frames: Vec<Frame>,
+    /// Requested frame-slot count; applied lazily before the next frame.
+    wanted_frames_in_flight: usize,
     submissions: RenderSubmissions,
     /// Prepared ahead of time to avoid waiting for a frame slot or image
     /// between input processing and rendering.
     next: Option<Prepared>,
     textures: Textures,
     buffers: Buffers,
-    mapped_arenas: [Option<MappedArena>; FRAMES_IN_FLIGHT],
+    mapped_arenas: Vec<Option<MappedArena>>,
     /// Target arena capacity applied when each frame slot is reused.
     mapped_arena_capacity: u64,
     bindless: Bindless,
@@ -188,20 +207,32 @@ impl VulkanCore {
             present_mode,
         );
         let swapchain_dirty = swapchain.handle == vk::SwapchainKHR::null();
-        log::info!("Present mode: {:?}", swapchain.present_mode);
+        log::info!(
+            "Present mode: {:?} (present_wait: {})",
+            swapchain.present_mode,
+            if device.present_wait_enabled {
+                "enabled"
+            } else {
+                "unavailable"
+            }
+        );
 
-        let frames: [Frame; FRAMES_IN_FLIGHT] =
-            std::array::from_fn(|idx| Frame::new(idx as u32, &device));
+        let frames_in_flight = DEFAULT_FRAMES_IN_FLIGHT;
+        let frames: Vec<Frame> = (0..frames_in_flight)
+            .map(|idx| Frame::new(idx as u32, &device))
+            .collect();
         let textures = Textures::new(core_id, &device);
         let mapped_arena_capacity = MappedArena::INITIAL_CAPACITY;
-        let mapped_arenas = std::array::from_fn(|slot| {
-            Some(MappedArena::new(
-                &device,
-                &mut allocator,
-                slot,
-                mapped_arena_capacity,
-            ))
-        });
+        let mapped_arenas: Vec<Option<MappedArena>> = (0..frames_in_flight)
+            .map(|slot| {
+                Some(MappedArena::new(
+                    &device,
+                    &mut allocator,
+                    slot,
+                    mapped_arena_capacity,
+                ))
+            })
+            .collect();
         let bindless = Bindless::new(&device);
         let pipelines = Pipelines::new(core_id, swapchain.format.format);
 
@@ -213,7 +244,8 @@ impl VulkanCore {
             allocator,
             swapchain,
             frames,
-            submissions: RenderSubmissions::default(),
+            wanted_frames_in_flight: frames_in_flight,
+            submissions: RenderSubmissions::new(frames_in_flight),
             next: None,
             textures,
             buffers: Buffers::new(core_id),
@@ -239,6 +271,22 @@ impl VulkanCore {
     pub fn set_present_mode(&mut self, mode: PresentMode) {
         self.swapchain.wanted_mode = mode;
         self.swapchain_dirty = true;
+    }
+
+    /// Configured maximum number of frames in flight.
+    pub fn frames_in_flight(&self) -> usize {
+        self.wanted_frames_in_flight
+    }
+
+    /// Sets the maximum number of frames in flight (`1` minimizes input-to-photon latency;
+    /// `2` allows CPU recording of the next frame to overlap GPU execution of the current one).
+    /// Applied lazily on the next frame.
+    ///
+    /// # Panics
+    /// Panics if `count == 0`.
+    pub fn set_frames_in_flight(&mut self, count: usize) {
+        assert!(count > 0, "frames_in_flight must be at least 1.");
+        self.wanted_frames_in_flight = count;
     }
 
     pub fn device(&self) -> &Device {
@@ -270,6 +318,47 @@ impl VulkanCore {
 
     fn is_minimized(&self) -> bool {
         self.window_extent.width == 0 || self.window_extent.height == 0
+    }
+
+    /// Rebuilds frame slots and per-frame mapped arenas to match `wanted_frames_in_flight`.
+    /// Waits for the device to go idle so no in-flight GPU work references the old resources.
+    fn rebuild_frames(&mut self) -> Result<(), vk::Result> {
+        if let Some(Prepared { slot, .. }) = self.next.take() {
+            self.frames[slot].consume_acquire(&self.device)?;
+        }
+        self.wait_idle();
+        let count = self.wanted_frames_in_flight;
+        self.submissions.resize_idle(count);
+        let completed_through = self.submissions.completed_through;
+        self.textures
+            .retire(&self.device, &mut self.allocator, completed_through);
+        self.buffers
+            .retire(&self.device, &mut self.allocator, completed_through);
+
+        for mapped_arena in self.mapped_arenas.drain(..).flatten() {
+            // SAFETY: `wait_idle` completed above, so no GPU work uses this arena.
+            unsafe { mapped_arena.destroy(&self.device, &mut self.allocator) };
+        }
+        for mut frame in self.frames.drain(..) {
+            // SAFETY: `wait_idle` completed above and any pending acquire semaphore was consumed.
+            unsafe { frame.destroy(&self.device) };
+        }
+
+        self.frames = (0..count)
+            .map(|idx| Frame::new(idx as u32, &self.device))
+            .collect();
+        self.mapped_arenas = (0..count)
+            .map(|slot| {
+                Some(MappedArena::new(
+                    &self.device,
+                    &mut self.allocator,
+                    slot,
+                    self.mapped_arena_capacity,
+                ))
+            })
+            .collect();
+        log::debug!("Frames in flight: {count}");
+        Ok(())
     }
 
     /// Rebuilds the swapchain at the current window size, giving up any image held in `next`.
@@ -391,6 +480,9 @@ impl VulkanCore {
         // rendering or presenting any stale prepared image.
         if self.is_minimized() {
             return Ok(());
+        }
+        if self.frames.len() != self.wanted_frames_in_flight {
+            self.rebuild_frames()?;
         }
         if self.swapchain_dirty && !self.recreate_swapchain()? {
             return Ok(());
@@ -528,19 +620,26 @@ impl VulkanCore {
             }
         }
         let t_pres = Instant::now();
-        let [t_wait, t_acq] = self.prepare_next()?;
+        let [t_wait, t_pwait, t_acq] = self.prepare_next()?;
         self.timings.record(
             t0,
-            [t_sub - t0, t_pres - t_sub, t_wait - t_pres, t_acq - t_wait],
+            [
+                t_sub - t0,
+                t_pres - t_sub,
+                t_wait - t_pres,
+                t_pwait - t_wait,
+                t_acq - t_pwait,
+            ],
         );
         Ok(())
     }
 
-    /// Processes texture uploads, waits for a reusable frame slot, and acquires
-    /// a swapchain image. Stores the (slot, image) pair in `next`. Leaves
-    /// `next` empty when minimized or the swapchain is out of date. Returns
-    /// timestamps after the fence wait and acquisition for frame timings.
-    fn prepare_next(&mut self) -> Result<[Instant; 2], vk::Result> {
+    /// Processes texture uploads, waits for a reusable frame slot, aligns to display
+    /// presentation (when `VK_KHR_present_wait` is active), and acquires a swapchain image.
+    /// Stores the (slot, image) pair in `next`. Leaves `next` empty when minimized or the
+    /// swapchain is out of date. Returns timestamps after the fence wait, present wait, and
+    /// acquisition for frame timings.
+    fn prepare_next(&mut self) -> Result<[Instant; 3], vk::Result> {
         self.textures.update(&self.device, &mut self.allocator);
         for (slot, image_view) in self.textures.take_ready() {
             // SAFETY: Synchronize CPU-side texture updates by updating
@@ -554,7 +653,7 @@ impl VulkanCore {
         // A zero-sized swapchain is invalid; hold nothing until the window is restored.
         if self.is_minimized() {
             let now = Instant::now();
-            return Ok([now, now]);
+            return Ok([now, now, now]);
         }
 
         let slot = self.submissions.next_slot();
@@ -566,6 +665,14 @@ impl VulkanCore {
         self.buffers
             .retire(&self.device, &mut self.allocator, completed_through);
         let t_wait = Instant::now();
+
+        if !self.swapchain_dirty && self.swapchain.wait_for_present(self.frames.len())? {
+            self.swapchain_dirty = true;
+            let now = Instant::now();
+            return Ok([t_wait, now, now]);
+        }
+        let t_pwait = Instant::now();
+
         let acquired = self.swapchain.acquire(self.frames[slot].image_acq_sem)?;
         // If acquisition fails or reports suboptimal, rebuild before the next frame.
         match acquired {
@@ -578,7 +685,7 @@ impl VulkanCore {
                 self.next = None;
             }
         }
-        Ok([t_wait, Instant::now()])
+        Ok([t_wait, t_pwait, Instant::now()])
     }
 }
 
@@ -628,8 +735,33 @@ mod tests {
     use super::RenderSubmissions;
 
     #[test]
+    fn retirement_with_single_frame_in_flight() {
+        let mut submissions = RenderSubmissions::new(1);
+        let slot = submissions.next_slot();
+        assert_eq!(slot, 0);
+        submissions.record_wait(slot);
+        assert_eq!(submissions.completed_through, 0);
+
+        submissions.record_submit(slot);
+        assert_eq!(submissions.last_submitted, 1);
+        assert_eq!(submissions.next_slot(), 0);
+        submissions.record_wait(slot);
+        assert_eq!(submissions.completed_through, 1);
+
+        // Acquisition can fail after the wait. Retrying keeps the same slot and submission number.
+        submissions.record_wait(slot);
+        assert_eq!(submissions.next_slot(), 0);
+        assert_eq!(submissions.last_submitted, 1);
+        assert_eq!(submissions.completed_through, 1);
+
+        submissions.record_submit(slot);
+        submissions.record_wait(slot);
+        assert_eq!(submissions.completed_through, 2);
+    }
+
+    #[test]
     fn retirement_follows_the_submission_on_the_waited_slot() {
-        let mut submissions = RenderSubmissions::default();
+        let mut submissions = RenderSubmissions::new(2);
         let first = submissions.next_slot();
         submissions.record_wait(first);
         assert_eq!(submissions.completed_through, 0);
@@ -657,5 +789,57 @@ mod tests {
         assert_eq!(submissions.next_slot(), second);
         submissions.record_wait(second);
         assert_eq!(submissions.completed_through, free_after);
+    }
+
+    #[test]
+    fn resizing_frame_slots_preserves_fifo_retirement() {
+        let mut submissions = RenderSubmissions::new(1);
+        for _ in 0..3 {
+            let slot = submissions.next_slot();
+            submissions.record_wait(slot);
+            submissions.record_submit(slot);
+        }
+        assert_eq!(submissions.last_submitted, 3);
+        assert_eq!(submissions.completed_through, 2);
+
+        // Grow 1 -> 3 after device idle.
+        submissions.resize_idle(3);
+        assert_eq!(submissions.completed_through, 3);
+
+        let mut slots = Vec::new();
+        for _ in 0..3 {
+            let slot = submissions.next_slot();
+            submissions.record_wait(slot);
+            submissions.record_submit(slot);
+            slots.push(slot);
+        }
+        assert_eq!(slots.len(), 3);
+        assert_ne!(slots[0], slots[1]);
+        assert_ne!(slots[1], slots[2]);
+        assert_ne!(slots[0], slots[2]);
+        assert_eq!(submissions.last_submitted, 6);
+        assert_eq!(submissions.completed_through, 3);
+
+        // Next wrap waits on the oldest in-flight submission (4).
+        let wrap = submissions.next_slot();
+        assert_eq!(wrap, slots[0]);
+        submissions.record_wait(wrap);
+        assert_eq!(submissions.completed_through, 4);
+
+        // Shrink 3 -> 1 after device idle.
+        submissions.resize_idle(1);
+        assert_eq!(submissions.completed_through, 6);
+        assert_eq!(submissions.next_slot(), 0);
+        submissions.record_wait(0);
+        submissions.record_submit(0);
+        assert_eq!(submissions.last_submitted, 7);
+        submissions.record_wait(0);
+        assert_eq!(submissions.completed_through, 7);
+    }
+
+    #[test]
+    #[should_panic(expected = "frames_in_flight must be at least 1")]
+    fn rejects_zero_frames_in_flight() {
+        let _ = RenderSubmissions::new(0);
     }
 }
